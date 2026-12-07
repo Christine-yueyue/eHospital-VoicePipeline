@@ -1,6 +1,7 @@
 """Create a private v3 .env without displaying secrets or changing v2."""
 
 import argparse
+import base64
 import os
 import secrets
 from pathlib import Path
@@ -18,7 +19,11 @@ if destination.exists():
 
 values = {
     'APP_ACCESS_TOKEN': secrets.token_urlsafe(32),
+    'APP_SESSION_SECRET': secrets.token_urlsafe(48),
     'WHATSAPP_VERIFY_TOKEN': secrets.token_urlsafe(32),
+    'WHATSAPP_TOKEN_ENCRYPTION_KEY': base64.urlsafe_b64encode(
+        secrets.token_bytes(32)
+    ).rstrip(b'=').decode(),
 }
 if args.reuse_v2_openai:
     original = dotenv_values(version_root.parent / '.env')

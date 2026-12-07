@@ -85,7 +85,7 @@ def test_webhook_has_independent_signature_auth(configured):
 
 def test_unconfigured_app_fails_closed(client, monkeypatch):
     monkeypatch.delenv('APP_ACCESS_TOKEN')
-    assert client.get('/api/config').status_code == 503
+    assert client.get('/api/config').status_code == 401
 
 
 def test_unsigned_and_tampered_body_never_enqueued(client):
@@ -241,7 +241,7 @@ def test_queue_limit_rolls_back_webhook_batch(client, monkeypatch):
 def processing(monkeypatch):
     paths = []
 
-    async def download(_id, directory):
+    async def download(_id, directory, _account=None):
         path = directory / 'note.ogg'
         path.write_bytes(b'mocked audio')
         paths.append(path)

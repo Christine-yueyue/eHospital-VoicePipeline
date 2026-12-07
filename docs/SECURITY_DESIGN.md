@@ -6,10 +6,13 @@ Status: implementation and regression tests added; four storage tests passed; fu
 
 ## 1. Security decision
 
-This application currently has one trusted operator and one backend owner. Anyone possessing `APP_ACCESS_TOKEN` has access to all contacts, transcripts, settings, and send operations. This is the supported prototype boundary. It does not provide staff accounts, roles, patient-level access controls, or tenant isolation.
+Doctor access uses phone-number OTP verification, short-lived signed sessions, and a server-derived owner ID. Contact, transcript, settings, schedule, and WhatsApp operations are scoped to that owner. The optional `APP_ACCESS_TOKEN` is retained only for the `legacy` owner and does not authenticate a doctor account. This implementation does not provide staff roles or patient-level authorization.
 
-The immediate changes strengthen that boundary without introducing an incomplete identity system:
+The implementation adds:
 
+- Allowlisted doctor phone sign-in with expiring OTP challenges, resend cooldown, and bounded verification attempts.
+- Per-doctor Meta account linking through Embedded Signup, one-time server-tracked signup state, server-side code exchange, WABA/phone verification, and encrypted token storage.
+- Owner-scoped data access with existing records assigned to the isolated `legacy` owner.
 - Authenticate API requests before reading their bodies, and bound ingestion before multipart or JSON parsing.
 - Treat model responses and client-supplied chat history as untrusted data. They cannot grant or revoke contact permission.
 - Require the operator to select permission status and supply its source when granting it. Keep invitation preview and send confirmation separate.
@@ -140,7 +143,7 @@ Acceptance tests must cover deletion during download/transcription, worker resta
 | --- | --- | --- |
 | P0 — before release of these changes | Run backend suite, Flutter analyzer/widget tests/build, and dependency audit | Recorded passing results; any failures resolved; no real provider traffic |
 | P0 — before public deployment | TLS reverse proxy, explicit public route allowlist, trusted forwarded headers, connection/rate/body/time limits | Unauthenticated probes cannot reach private data; spoofed forwarding headers cannot evade limits |
-| P0 — before multiple operators | OIDC/OAuth login, short-lived access tokens, role and record ownership checks | Two-user/two-tenant tests prove cross-account reads, writes, socket access, and sends are denied |
+| P0 — before public multi-doctor deployment | OTP abuse controls, session revocation/refresh policy, and comprehensive two-owner tests for reads, writes, sockets, webhooks, and sends | Abuse and cross-owner tests pass; operational recovery and logout/revocation behavior are documented |
 | P0 — before real sensitive data | Retention/deletion design above, encryption at rest and in backups, key management, consent and provider data agreements | Demonstrated deletion/restore workflow and reviewed access/data policy |
 | P1 | Shared rate/cost limits, WebSocket admission, decoder isolation, storage quotas | Bounded abusive/parallel workloads; spent budget cannot multiply across workers |
 | P1 | Actor-based audit trail and dispatch/consent revision controls | Traceable consent changes and send authorization without storing message content in logs |
@@ -159,6 +162,7 @@ New tests intentionally use malformed inputs and state changes at authorization 
 | --- | --- |
 | Route-wide HTTP authentication; early rejection; oversized and chunked bodies; spoofed lengths; timeouts and concurrency cleanup | `backend/tests/test_security.py` |
 | Bad/oversized WebSocket authentication frames | `backend/tests/test_security.py` |
+| One-time Embedded Signup state, owner binding, encrypted token storage, account status, and unauthenticated completion rejection | `backend/tests/test_whatsapp_signup.py` |
 | Storage permissions, extension handling, partial-copy cleanup, and disabled live persistence | `backend/tests/test_storage_security.py` |
 | Injected consent, forged assistant history, strict model-output validation, consent evidence | `backend/tests/test_followup_security.py` |
 | Preview without send, one send per draft, uncertain outcomes, revoked consent, changed templates and allowlists | `backend/tests/test_followup_security.py` |

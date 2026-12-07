@@ -6,6 +6,7 @@ import re
 import httpx
 from fastapi import HTTPException
 
+import auth
 
 def check_meta_response(response: httpx.Response) -> None:
     if response.is_success:
@@ -42,13 +43,19 @@ def check_meta_response(response: httpx.Response) -> None:
 
 
 async def verify_template(language: str, template_name: str | None = None,
-                          *, max_parameters: int = 1) -> dict:
+                          *, max_parameters: int = 1,
+                          owner_id: str | None = None) -> dict:
     """Return a supported, approved template from the actual sending account."""
-    settings = {key: os.getenv(key, '').strip() for key in (
-        'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_WABA_ID',
-        'WHATSAPP_GRAPH_VERSION')}
-    if not all(settings.values()):
-        raise HTTPException(503, 'Configure the WhatsApp token, sending phone, WABA, and Graph version.')
+    account = auth.whatsapp_account(owner_id)
+    graph_version = os.getenv('WHATSAPP_GRAPH_VERSION', '').strip()
+    if not account or not graph_version:
+        raise HTTPException(503, 'Connect a WhatsApp Business account and configure the Graph API version.')
+    settings = {
+        'WHATSAPP_ACCESS_TOKEN': account['access_token'],
+        'WHATSAPP_PHONE_NUMBER_ID': account['phone_number_id'],
+        'WHATSAPP_WABA_ID': account['waba_id'],
+        'WHATSAPP_GRAPH_VERSION': graph_version,
+    }
     name = (template_name or os.getenv('WHATSAPP_FOLLOWUP_TEMPLATE_NAME', '').strip()).strip()
     if not name:
         raise HTTPException(503, 'Configure a template name or choose one from the approved Meta templates.')
@@ -125,13 +132,19 @@ async def verify_template(language: str, template_name: str | None = None,
             'parameter_count': len(parameters), 'preview': '\n\n'.join(text_parts)}
 
 
-async def list_approved_templates(language: str | None = None) -> list[dict]:
+async def list_approved_templates(language: str | None = None,
+                                  owner_id: str | None = None) -> list[dict]:
     """List account-owned approved text templates usable by this backend."""
-    settings = {key: os.getenv(key, '').strip() for key in (
-        'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_WABA_ID',
-        'WHATSAPP_GRAPH_VERSION')}
-    if not all(settings.values()):
-        raise HTTPException(503, 'Configure the WhatsApp token, sending phone, WABA, and Graph version.')
+    account = auth.whatsapp_account(owner_id)
+    graph_version = os.getenv('WHATSAPP_GRAPH_VERSION', '').strip()
+    if not account or not graph_version:
+        raise HTTPException(503, 'Connect a WhatsApp Business account and configure the Graph API version.')
+    settings = {
+        'WHATSAPP_ACCESS_TOKEN': account['access_token'],
+        'WHATSAPP_PHONE_NUMBER_ID': account['phone_number_id'],
+        'WHATSAPP_WABA_ID': account['waba_id'],
+        'WHATSAPP_GRAPH_VERSION': graph_version,
+    }
     if language is not None and not re.fullmatch(r'[a-z]{2,3}(?:_[A-Z]{2})?', language):
         raise HTTPException(400, 'Choose a valid WhatsApp template language code.')
     base = f"https://graph.facebook.com/{settings['WHATSAPP_GRAPH_VERSION']}"
@@ -162,7 +175,8 @@ async def list_approved_templates(language: str | None = None) -> list[dict]:
                 or key in seen):
             continue
         try:
-            verified = await verify_template(item_language, name, max_parameters=5)
+            verified = await verify_template(item_language, name, max_parameters=5,
+                                             owner_id=owner_id)
         except HTTPException:
             continue
         result.append(verified)

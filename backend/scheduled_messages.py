@@ -18,6 +18,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+import auth
 import followup
 import voice_feedback
 from whatsapp_templates import check_meta_response, list_approved_templates, template_payload, verify_template
@@ -41,6 +42,7 @@ def initialize() -> None:
             CREATE TABLE IF NOT EXISTS scheduled_messages (
                 id TEXT PRIMARY KEY,
                 schedule_id TEXT NOT NULL,
+                owner_id TEXT NOT NULL DEFAULT 'legacy',
                 contact_id TEXT NOT NULL REFERENCES wa_contacts(id),
                 recipient_phone TEXT NOT NULL,
                 template_name TEXT NOT NULL,
@@ -60,6 +62,11 @@ def initialize() -> None:
             CREATE INDEX IF NOT EXISTS idx_scheduled_messages_batch
                 ON scheduled_messages(schedule_id, created_at);
         ''')
+        columns = {row[1] for row in db.execute('PRAGMA table_info(scheduled_messages)')}
+        if 'owner_id' not in columns:
+            db.execute("ALTER TABLE scheduled_messages ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
+        db.execute('CREATE INDEX IF NOT EXISTS idx_scheduled_messages_owner_due '
+                   'ON scheduled_messages(owner_id,status,scheduled_time)')
 
 
 def recover_after_restart() -> None:
@@ -139,10 +146,12 @@ class ScheduleInput(BaseModel):
 
 
 def _contact_rows(recipients: list[str]):
+    owner_id = auth.current_owner_id()
     with _db() as db:
         rows = []
         for phone in recipients:
-            row = db.execute('SELECT id,wa_id,consent FROM wa_contacts WHERE wa_id=?', (phone,)).fetchone()
+            row = db.execute('''SELECT id,wa_id,consent FROM wa_contacts
+                WHERE wa_id=? AND owner_id=?''', (phone,owner_id)).fetchone()
             if not row:
                 raise HTTPException(400, 'Every recipient must be an existing contact.')
             if row['consent'] != 'granted':
@@ -157,11 +166,12 @@ def _contact_rows(recipients: list[str]):
 @router.get('/templates')
 async def approved_templates(language: str | None = None):
     """Return actual Meta-approved text templates, optionally filtered by language."""
-    return {'templates': await list_approved_templates(language)}
+    return {'templates': await list_approved_templates(language, auth.current_owner_id())}
 
 
 @router.post('')
 async def create_schedule(request: ScheduleInput):
+    owner_id = auth.current_owner_id()
     when = _aware_time(request.scheduled_time)
     recipients = _contact_rows(request.recipients)
     template = await verify_template(request.template_language, request.template_name, max_parameters=5)
@@ -175,14 +185,15 @@ async def create_schedule(request: ScheduleInput):
         db.execute('BEGIN IMMEDIATE')
         for contact in recipients:
             # Recheck consent and allowlist at the write boundary.
-            fresh = db.execute('SELECT consent FROM wa_contacts WHERE id=?', (contact['id'],)).fetchone()
+            fresh = db.execute('SELECT consent FROM wa_contacts WHERE id=? AND owner_id=?',
+                               (contact['id'],owner_id)).fetchone()
             if not fresh or fresh['consent'] != 'granted':
                 raise HTTPException(403, 'Recipient permission changed; no schedule was created.')
             db.execute('''INSERT INTO scheduled_messages
-                (id,schedule_id,contact_id,recipient_phone,template_name,template_language,
+                (id,schedule_id,owner_id,contact_id,recipient_phone,template_name,template_language,
                  template_parameters,scheduled_time,timezone,status,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,'pending',?)''',
-                (str(uuid.uuid4()), schedule_id, contact['id'], contact['wa_id'],
+                VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?)''',
+                (str(uuid.uuid4()), schedule_id, owner_id, contact['id'], contact['wa_id'],
                  request.template_name, request.template_language,
                  json.dumps(request.template_parameters), when, request.timezone, now))
     return {'schedule_id': schedule_id, 'status': 'pending', 'recipient_count': len(recipients),
@@ -191,12 +202,14 @@ async def create_schedule(request: ScheduleInput):
             'timezone': request.timezone}
 
 
-def list_schedules():
+def list_schedules(owner_id: str | None = None):
     initialize()
+    owner_id = owner_id or auth.current_owner_id()
     with _db() as db:
         rows = db.execute('''SELECT s.*,c.name AS contact_name FROM scheduled_messages s
             JOIN wa_contacts c ON c.id=s.contact_id
-            ORDER BY s.scheduled_time DESC,s.created_at DESC LIMIT 500''').fetchall()
+            WHERE s.owner_id=?
+            ORDER BY s.scheduled_time DESC,s.created_at DESC LIMIT 500''', (owner_id,)).fetchall()
     groups: dict[str, dict] = {}
     for row in rows:
         value = dict(row)
@@ -223,13 +236,18 @@ def list_schedules():
 
 @router.get('')
 async def schedules_list():
-    return {'schedules': list_schedules()}
+    return {'schedules': list_schedules(auth.current_owner_id())}
 
 
 async def _submit(row: dict) -> None:
     """One HTTP attempt after a durable claim. Ambiguous outcomes are never retried."""
+    owner_id = row['owner_id']
+    account = auth.whatsapp_account(owner_id)
     try:
-        template = await verify_template(row['template_language'], row['template_name'], max_parameters=5)
+        if account is None:
+            raise HTTPException(503, 'The WhatsApp Business account is no longer connected.')
+        template = await verify_template(row['template_language'], row['template_name'],
+                                         max_parameters=5, owner_id=owner_id)
         parameters = json.loads(row['template_parameters'])
         body = {'messaging_product': 'whatsapp', 'recipient_type': 'individual',
                 'to': row['recipient_phone'], 'type': 'template',
@@ -237,8 +255,8 @@ async def _submit(row: dict) -> None:
         async with httpx.AsyncClient(timeout=20) as client:
             response = await client.post(
                 f"https://graph.facebook.com/{os.environ['WHATSAPP_GRAPH_VERSION']}/"
-                f"{os.environ['WHATSAPP_PHONE_NUMBER_ID']}/messages",
-                headers={'Authorization': f"Bearer {os.environ['WHATSAPP_ACCESS_TOKEN']}",
+                f"{account['phone_number_id']}/messages",
+                headers={'Authorization': 'Bearer ' + account['access_token'],
                          'Content-Type': 'application/json'}, json=body)
         if not response.is_success:
             try:

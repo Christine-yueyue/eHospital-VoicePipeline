@@ -9,6 +9,8 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+import auth
+
 RETENTION_SECONDS = 24 * 3600
 DEDUPE_SECONDS = 7 * 24 * 3600
 MAX_PENDING = 100
@@ -26,6 +28,7 @@ def database():
         db.execute('PRAGMA secure_delete=ON')
         db.execute("""CREATE TABLE IF NOT EXISTS messages (
             id TEXT PRIMARY KEY, media_id TEXT NOT NULL, sender TEXT NOT NULL,
+            owner_id TEXT NOT NULL DEFAULT 'legacy',
             target TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
             status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
             available REAL NOT NULL DEFAULT 0, transcript TEXT NOT NULL DEFAULT '',
@@ -39,6 +42,9 @@ def database():
             db.execute('ALTER TABLE messages ADD COLUMN message_id TEXT')
         if 'audio_path' not in columns:
             db.execute('ALTER TABLE messages ADD COLUMN audio_path TEXT')
+        if 'owner_id' not in columns:
+            db.execute("ALTER TABLE messages ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
+        db.execute('CREATE INDEX IF NOT EXISTS idx_messages_owner_created ON messages(owner_id,created)')
         yield db
     finally:
         db.close()
@@ -54,7 +60,8 @@ def prune(db):
     db.execute("DELETE FROM messages WHERE created < ?", (now - DEDUPE_SECONDS,))
 
 
-def enqueue(events: list[dict], target: str) -> int:
+def enqueue(events: list[dict], target: str, owner_id: str | None = None) -> int:
+    owner_id = owner_id or auth.current_owner_id()
     now = time.time()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -62,6 +69,7 @@ def enqueue(events: list[dict], target: str) -> int:
         pending = db.execute("SELECT COUNT(*) FROM messages WHERE status IN ('queued','processing')").fetchone()[0]
         inserted = 0
         for event in events:
+            event_owner = event.get('owner_id') or owner_id
             queue_id = event.get('id') or str(uuid.uuid4())
             if db.execute("SELECT 1 FROM messages WHERE id=?", (queue_id,)).fetchone():
                 continue
@@ -69,9 +77,9 @@ def enqueue(events: list[dict], target: str) -> int:
                 # Roll back the whole webhook batch. Meta can retry it safely.
                 raise HTTPException(503, "WhatsApp inbox is busy. Retry later.")
             created = event.get('received_at') or now
-            db.execute("""INSERT INTO messages (id,media_id,sender,target,created,updated,message_id)
-                VALUES (?,?,?,?,?,?,?)""", (queue_id, event['media_id'],
-                f"…{event.get('sender', '')[-4:]}", target, created, now,
+            db.execute("""INSERT INTO messages (id,media_id,sender,owner_id,target,created,updated,message_id)
+                VALUES (?,?,?,?,?,?,?,?)""", (queue_id, event['media_id'],
+                f"…{event.get('sender', '')[-4:]}", event_owner, target, created, now,
                 event.get('message_id')))
             inserted += 1
         db.commit()
@@ -119,11 +127,13 @@ def set_audio_path(message: dict, audio_path: str):
         db.commit()
 
 
-def list_messages() -> list[dict]:
+def list_messages(owner_id: str | None = None) -> list[dict]:
+    owner_id = owner_id or auth.current_owner_id()
     with database() as db:
         prune(db)
         rows = db.execute("""SELECT id,sender,target,created,status,transcript,translation,error
-            FROM messages WHERE status != 'deleted' ORDER BY created DESC LIMIT 100""").fetchall()
+            FROM messages WHERE owner_id=? AND status != 'deleted'
+            ORDER BY created DESC LIMIT 100""", (owner_id,)).fetchall()
         db.commit()
         return [dict(row) for row in rows]
 
@@ -134,18 +144,21 @@ def expire_results():
         db.commit()
 
 
-def retry_message(message_id: str):
+def retry_message(message_id: str, owner_id: str | None = None):
+    owner_id = owner_id or auth.current_owner_id()
     with database() as db:
         prune(db)
         result = db.execute("""UPDATE messages SET status='queued', attempts=0, available=0,
-            error='', updated=? WHERE id=? AND status IN ('failed','partial')""", (time.time(), message_id))
+            error='', updated=? WHERE id=? AND owner_id=?
+            AND status IN ('failed','partial')""", (time.time(), message_id, owner_id))
         db.commit()
         if not result.rowcount:
             raise HTTPException(409, "Only a failed or partially translated message can be retried.")
 
 
-def delete_message(message_id: str):
+def delete_message(message_id: str, owner_id: str | None = None):
+    owner_id = owner_id or auth.current_owner_id()
     with database() as db:
         db.execute("""UPDATE messages SET status='deleted', media_id='', sender='', audio_path=NULL,
-            transcript='', translation='', error='' WHERE id=?""", (message_id,))
+            transcript='', translation='', error='' WHERE id=? AND owner_id=?""", (message_id, owner_id))
         db.commit()

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
+import auth
 import voice_feedback
 
 router = APIRouter(prefix='/api/external/v1', tags=['third-party read API'])
@@ -28,12 +29,13 @@ def _public_record(row: sqlite3.Row) -> dict:
     return item
 
 
-def _record(record_id: int) -> sqlite3.Row:
+def _record(record_id: int, owner_id: str | None = None) -> sqlite3.Row:
+    owner_id = owner_id or auth.current_owner_id()
     voice_feedback.initialize()
     with sqlite3.connect(voice_feedback.database_path(), timeout=10) as db:
         db.row_factory = sqlite3.Row
         row = db.execute(
-            'SELECT * FROM voice_feedback WHERE id=?', (record_id,)
+            'SELECT * FROM voice_feedback WHERE id=? AND owner_id=?', (record_id, owner_id)
         ).fetchone()
     if row is None:
         raise HTTPException(404, 'Voice feedback record not found.')
@@ -68,7 +70,8 @@ async def list_voice_feedback(
     if since and until and since > until:
         raise HTTPException(422, 'since must not be later than until.')
     clauses = []
-    values: list[object] = []
+    values: list[object] = [auth.current_owner_id()]
+    clauses.append('owner_id=?')
     for column, value in (('source', source), ('transcription_status', status)):
         if value is not None:
             clauses.append(f'{column}=?')

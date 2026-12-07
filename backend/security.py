@@ -9,7 +9,12 @@ from threading import Lock
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
-from auth import app_token, authorized
+from auth import (
+    LEGACY_OWNER_ID,
+    owner_from_header,
+    reset_current_owner,
+    set_current_owner,
+)
 
 
 def third_party_token() -> str:
@@ -62,19 +67,33 @@ class APIProtectionMiddleware:
 
         headers = Headers(scope=scope)
         is_external_read_api = path.startswith('/api/external/v1/')
-        configured_token = third_party_token() if is_external_read_api else app_token()
-        if not configured_token:
-            setting = 'THIRD_PARTY_API_TOKEN' if is_external_read_api else 'APP_ACCESS_TOKEN'
-            await reject(503, f'Set {setting} in the backend .env file.')
-            return
-        auth_ok = (third_party_authorized(headers.get('authorization', ''))
-                   if is_external_read_api else authorized(headers.get('authorization', '')))
-        if len(headers.getlist('authorization')) != 1 or not auth_ok:
-            error = ('Invalid third-party API token.' if is_external_read_api
-                     else 'Enter the correct app access token in Connection settings.')
-            await reject(401, error,
-                         {'WWW-Authenticate': 'Bearer'})
-            return
+        is_public_auth = path in {
+            '/api/auth/otp/send',
+            '/api/auth/otp/verify',
+            '/api/whatsapp/signup/complete',
+        }
+        owner_id = None
+        if not is_public_auth:
+            auth_headers = headers.getlist('authorization')
+            if len(auth_headers) != 1:
+                await reject(401, 'Sign in to continue.', {'WWW-Authenticate': 'Bearer'})
+                return
+            if is_external_read_api:
+                configured_token = third_party_token()
+                if not configured_token:
+                    await reject(503, 'Set THIRD_PARTY_API_TOKEN in the backend .env file.')
+                    return
+                if not third_party_authorized(auth_headers[0]):
+                    await reject(401, 'Invalid third-party API token.',
+                                 {'WWW-Authenticate': 'Bearer'})
+                    return
+                owner_id = LEGACY_OWNER_ID
+            else:
+                owner_id = owner_from_header(auth_headers[0])
+                if owner_id is None:
+                    await reject(401, 'Your session is invalid or expired. Sign in again.',
+                                 {'WWW-Authenticate': 'Bearer'})
+                    return
 
         if path.rstrip('/') == '/api/transcribe':
             limit = self.upload_bytes + MULTIPART_OVERHEAD_BYTES
@@ -141,7 +160,14 @@ class APIProtectionMiddleware:
                     delivered = remaining == 0
                     return {'type': 'http.request', 'body': chunk, 'more_body': not delivered}
 
-                await self.app(scope, replay, private_send)
+                if owner_id is None:
+                    await self.app(scope, replay, private_send)
+                else:
+                    context_token = set_current_owner(owner_id)
+                    try:
+                        await self.app(scope, replay, private_send)
+                    finally:
+                        reset_current_owner(context_token)
         finally:
             with self.lock:
                 self.active -= 1

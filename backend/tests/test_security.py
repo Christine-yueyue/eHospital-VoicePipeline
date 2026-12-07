@@ -64,6 +64,12 @@ def test_every_http_api_route_requires_authentication(isolated):
             for method in methods - {'head', 'options'}:
                 if path.startswith('/api/external/v1/'):
                     continue
+                if path in {
+                    '/api/auth/otp/send',
+                    '/api/auth/otp/verify',
+                    '/api/whatsapp/signup/complete',
+                }:
+                    continue
                 response = client.request(method, path.replace('{task_id}', 'missing'))
                 assert response.status_code == 401, (method, path)
                 assert response.headers['cache-control'] == 'no-store'

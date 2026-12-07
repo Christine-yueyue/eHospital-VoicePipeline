@@ -5,6 +5,49 @@ class AppStrings {
   static const Map<String, Map<String, String>> _copy = {
     'fr': {
       'Connection settings': 'Paramètres de connexion',
+      'Sign in to Voice Notes': 'Se connecter à Voice Notes',
+      'Sign in with your phone number. Your records and WhatsApp account are isolated from other doctors.':
+          'Connectez-vous avec votre numéro de téléphone. Vos dossiers et votre compte WhatsApp sont isolés de ceux des autres médecins.',
+      'Phone number with country code': 'Numéro de téléphone avec indicatif',
+      'Sending code…': 'Envoi du code…',
+      'Send verification code': 'Envoyer le code de vérification',
+      'Verification code': 'Code de vérification',
+      'Verifying…': 'Vérification…',
+      'Verify and sign in': 'Vérifier et se connecter',
+      'Your doctor account': 'Votre compte médecin',
+      'Signed in': 'Connecté',
+      'Your WhatsApp Business account': 'Votre compte WhatsApp Business',
+      'No WhatsApp Business number connected.':
+          'Aucun numéro WhatsApp Business connecté.',
+      'Connect My WhatsApp Business': 'Connecter mon WhatsApp Business',
+      'Refresh WhatsApp status': 'Actualiser le statut WhatsApp',
+      'Disconnect WhatsApp Business?': 'Déconnecter WhatsApp Business ?',
+      'Disconnect WhatsApp Business': 'Déconnecter WhatsApp Business',
+      'This stops this app from using your connected WhatsApp number.':
+          'L’application n’utilisera plus votre numéro WhatsApp connecté.',
+      'Sign out': 'Se déconnecter',
+      'Connected': 'Connecté',
+      'Disconnect': 'Déconnecter',
+      'Could not restore the secure sign-in session.':
+          'Impossible de restaurer la session de connexion sécurisée.',
+      'Could not clear the secure sign-in session.':
+          'Impossible d’effacer la session de connexion sécurisée.',
+      'Could not receive the WhatsApp signup return link.':
+          'Impossible de recevoir le lien de retour WhatsApp.',
+      'The verification request took too long. Try again.':
+          'La demande de vérification a pris trop de temps. Réessayez.',
+      'Could not request a verification code. Check the server and try again.':
+          'Impossible de demander un code. Vérifiez le serveur et réessayez.',
+      'Could not verify the code. Check the server and try again.':
+          'Impossible de vérifier le code. Vérifiez le serveur et réessayez.',
+      'The signup request took too long. Try again.':
+          'La demande de connexion a pris trop de temps. Réessayez.',
+      'Could not start WhatsApp signup. Check the connection and try again.':
+          'Impossible de démarrer la connexion WhatsApp. Vérifiez la connexion et réessayez.',
+      'Could not refresh the WhatsApp account status.':
+          'Impossible d’actualiser le statut du compte WhatsApp.',
+      'Could not disconnect the WhatsApp account. Try again.':
+          'Impossible de déconnecter le compte WhatsApp. Réessayez.',
       'Ready when you are': 'Prêt quand vous l’êtes',
       'Transcribing and translating your file…':
           'Transcription et traduction du fichier…',
@@ -170,6 +213,49 @@ class AppStrings {
     },
     'ar': {
       'Connection settings': 'إعدادات الاتصال',
+      'Sign in to Voice Notes': 'تسجيل الدخول إلى Voice Notes',
+      'Sign in with your phone number. Your records and WhatsApp account are isolated from other doctors.':
+          'سجّل الدخول برقم هاتفك. سجلاتك وحساب واتساب الخاص بك معزولة عن الأطباء الآخرين.',
+      'Phone number with country code': 'رقم الهاتف مع رمز الدولة',
+      'Sending code…': 'جارٍ إرسال الرمز…',
+      'Send verification code': 'إرسال رمز التحقق',
+      'Verification code': 'رمز التحقق',
+      'Verifying…': 'جارٍ التحقق…',
+      'Verify and sign in': 'تحقق وسجّل الدخول',
+      'Your doctor account': 'حساب الطبيب الخاص بك',
+      'Signed in': 'تم تسجيل الدخول',
+      'Your WhatsApp Business account': 'حساب واتساب للأعمال الخاص بك',
+      'No WhatsApp Business number connected.':
+          'لم يتم ربط رقم واتساب للأعمال.',
+      'Connect My WhatsApp Business': 'ربط واتساب للأعمال الخاص بي',
+      'Refresh WhatsApp status': 'تحديث حالة واتساب',
+      'Disconnect WhatsApp Business?': 'هل تريد قطع اتصال واتساب للأعمال؟',
+      'Disconnect WhatsApp Business': 'قطع اتصال واتساب للأعمال',
+      'This stops this app from using your connected WhatsApp number.':
+          'سيمنع ذلك التطبيق من استخدام رقم واتساب المرتبط.',
+      'Sign out': 'تسجيل الخروج',
+      'Connected': 'متصل',
+      'Disconnect': 'قطع الاتصال',
+      'Could not restore the secure sign-in session.':
+          'تعذرت استعادة جلسة تسجيل الدخول الآمنة.',
+      'Could not clear the secure sign-in session.':
+          'تعذر مسح جلسة تسجيل الدخول الآمنة.',
+      'Could not receive the WhatsApp signup return link.':
+          'تعذر استلام رابط العودة من واتساب.',
+      'The verification request took too long. Try again.':
+          'استغرق طلب التحقق وقتًا طويلًا. حاول مرة أخرى.',
+      'Could not request a verification code. Check the server and try again.':
+          'تعذر طلب رمز التحقق. تحقق من الخادم وحاول مرة أخرى.',
+      'Could not verify the code. Check the server and try again.':
+          'تعذر التحقق من الرمز. تحقق من الخادم وحاول مرة أخرى.',
+      'The signup request took too long. Try again.':
+          'استغرق طلب الربط وقتًا طويلًا. حاول مرة أخرى.',
+      'Could not start WhatsApp signup. Check the connection and try again.':
+          'تعذر بدء ربط واتساب. تحقق من الاتصال وحاول مرة أخرى.',
+      'Could not refresh the WhatsApp account status.':
+          'تعذر تحديث حالة حساب واتساب.',
+      'Could not disconnect the WhatsApp account. Try again.':
+          'تعذر قطع اتصال حساب واتساب. حاول مرة أخرى.',
       'Ready when you are': 'جاهز عندما تكون مستعدًا',
       'Transcribing and translating your file…': 'جارٍ نسخ ملفك وترجمته…',
       'Connecting to live translation…': 'جارٍ الاتصال بالترجمة المباشرة…',

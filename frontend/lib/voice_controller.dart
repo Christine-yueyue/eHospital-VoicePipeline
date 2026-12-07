@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:app_links/app_links.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:record/record.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'app_strings.dart';
 
@@ -30,8 +34,13 @@ class VoiceController extends ChangeNotifier {
           ),
       _http = client ?? http.Client();
 
+  static const _secureStorage = FlutterSecureStorage();
+  static const _sessionTokenKey = 'doctor_session_token';
+  static const _serverAddressKey = 'backend_address';
   String baseUrl;
   String _accessToken = '';
+  String doctorPhone = '';
+  String? authMessage;
   bool connected = false;
   bool saveToDatabase = true;
   String localeCode = 'en';
@@ -40,6 +49,7 @@ class VoiceController extends ChangeNotifier {
   final http.Client _http;
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _events;
+  StreamSubscription<Uri>? _appLinks;
   StreamSubscription<Uint8List>? _audio;
   Completer<void>? _ready;
   Completer<void>? _microphoneDone;
@@ -49,6 +59,7 @@ class VoiceController extends ChangeNotifier {
   int _session = 0;
   int _audioBytesSent = 0;
   bool _disposed = false;
+  bool _hasPersistedSession = false;
   StreamSubscription<Uint8List>? _assistantAudio;
   Completer<void>? _assistantAudioDone;
   final List<int> _assistantPcm = [];
@@ -82,6 +93,130 @@ class VoiceController extends ChangeNotifier {
   };
   String get targetName => targetLanguageNames[targetLanguage] ?? 'Translation';
   String t(String text) => AppStrings.translate(localeCode, text);
+
+  Future<void> initialize() async {
+    try {
+      final savedAddress = await _secureStorage.read(key: _serverAddressKey);
+      final savedToken = await _secureStorage.read(key: _sessionTokenKey);
+      if (savedAddress != null && validateAddress(savedAddress) == null) {
+        baseUrl = savedAddress;
+      }
+      if (savedToken != null && savedToken.isNotEmpty) {
+        _hasPersistedSession = true;
+        await connectToBackend(baseUrl, savedToken);
+        if (connected) await refreshWhatsappAccount();
+      }
+    } on PlatformException {
+      error = t('Could not restore the secure sign-in session.');
+      _notify();
+    }
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.android)) {
+      final links = AppLinks();
+      try {
+        final initialLink = await links.getInitialLink();
+        if (initialLink != null) _handleAppLink(initialLink);
+      } on PlatformException {
+        error = t('Could not receive the WhatsApp signup return link.');
+        _notify();
+      }
+      _appLinks = links.uriLinkStream.listen(
+        _handleAppLink,
+        onError: (Object error, StackTrace stackTrace) {
+          this.error = t('Could not receive the WhatsApp signup return link.');
+          _notify();
+        },
+      );
+    }
+  }
+
+  void _handleAppLink(Uri uri) {
+    final backend = Uri.tryParse(baseUrl);
+    if (backend == null ||
+        uri.scheme != 'https' ||
+        uri.host != backend.host ||
+        !uri.path.endsWith('/whatsapp/callback') ||
+        uri.queryParameters['signup'] != 'complete') {
+      return;
+    }
+    unawaited(refreshWhatsappAccount());
+  }
+
+  Future<void> requestOtp(String address, String phone) async {
+    final problem = validateAddress(address);
+    if (problem != null) {
+      error = problem;
+      _notify();
+      return;
+    }
+    error = null;
+    authMessage = null;
+    _notify();
+    try {
+      final response = await _http
+          .post(
+            _url('/api/auth/otp/send', address: address.trim()),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({'phone': phone.trim()}),
+          )
+          .timeout(const Duration(seconds: 15));
+      final body = _responseBody(response);
+      baseUrl = address.trim();
+      authMessage = body['message'] as String?;
+    } on FormatException catch (e) {
+      error = e.message;
+    } on TimeoutException {
+      error = t('The verification request took too long. Try again.');
+    } catch (_) {
+      error = t('Could not request a verification code. Check the server and try again.');
+    }
+    _notify();
+  }
+
+  Future<bool> verifyOtp(String address, String phone, String code) async {
+    final problem = validateAddress(address);
+    if (problem != null) {
+      error = problem;
+      _notify();
+      return false;
+    }
+    error = null;
+    authMessage = null;
+    _notify();
+    try {
+      final response = await _http
+          .post(
+            _url('/api/auth/otp/verify', address: address.trim()),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({'phone': phone.trim(), 'code': code.trim()}),
+          )
+          .timeout(const Duration(seconds: 15));
+      final body = _responseBody(response);
+      final token = body['access_token'] as String?;
+      if (token == null || token.isEmpty) {
+        throw const FormatException('The server did not return a sign-in session.');
+      }
+      final success = await connectToBackend(
+        address,
+        token,
+        persistSession: true,
+      );
+      if (success) {
+        doctorPhone = body['phone'] as String? ?? phone.trim();
+        await refreshWhatsappAccount();
+      }
+      return success;
+    } on FormatException catch (e) {
+      error = e.message;
+    } on TimeoutException {
+      error = t('The verification request took too long. Try again.');
+    } catch (_) {
+      error = t('Could not verify the code. Check the server and try again.');
+    }
+    _notify();
+    return false;
+  }
 
   void setLocale(String value) {
     if (!{'en', 'fr', 'ar'}.contains(value)) return;
@@ -246,7 +381,11 @@ class VoiceController extends ChangeNotifier {
         (values[0] == 192 && values[1] == 168);
   }
 
-  Future<bool> connectToBackend(String address, String accessToken) async {
+  Future<bool> connectToBackend(
+    String address,
+    String accessToken, {
+    bool persistSession = false,
+  }) async {
     if (busy) return false;
     final problem = validateAddress(address);
     if (problem != null || accessToken.trim().isEmpty) {
@@ -267,6 +406,11 @@ class VoiceController extends ChangeNotifier {
         throw const FormatException(
           'Connect to the v3 backend. This server uses another version.',
         );
+      }
+      if (persistSession) {
+        await _secureStorage.write(key: _sessionTokenKey, value: accessToken.trim());
+        await _secureStorage.write(key: _serverAddressKey, value: address.trim());
+        _hasPersistedSession = true;
       }
       baseUrl = address.trim();
       _accessToken = accessToken.trim();
@@ -523,9 +667,20 @@ class VoiceController extends ChangeNotifier {
         .timeout(const Duration(seconds: 15)),
   );
 
-  void disconnect() {
+  Future<void> disconnect() async {
     if (busy) return;
+    if (_hasPersistedSession) {
+      try {
+        await _secureStorage.delete(key: _sessionTokenKey);
+        _hasPersistedSession = false;
+      } on PlatformException {
+        error = t('Could not clear the secure sign-in session.');
+        _notify();
+        return;
+      }
+    }
     _accessToken = '';
+    doctorPhone = '';
     connected = false;
     whatsapp = {};
     _fileBytes = null;
@@ -534,6 +689,7 @@ class VoiceController extends ChangeNotifier {
     translation = '';
     _translationFallback = false;
     error = null;
+    authMessage = null;
     _notify();
   }
 
@@ -552,6 +708,83 @@ class VoiceController extends ChangeNotifier {
     } catch (_) {
       // Picking a file still works offline. Upload gives a visible connection error.
     }
+  }
+
+  Future<void> startWhatsappSignup() async {
+    error = null;
+    _notify();
+    try {
+      final response = await _http
+          .post(_url('/api/whatsapp/signup/session'), headers: _headers)
+          .timeout(const Duration(seconds: 15));
+      final body = _responseBody(response);
+      final url = Uri.tryParse(body['signup_url'] as String? ?? '');
+      if (url == null || url.scheme != 'https' || url.host.isEmpty) {
+        throw const FormatException(
+          'The server returned an invalid Meta signup link.',
+        );
+      }
+      if (!await launchUrl(url, mode: LaunchMode.externalApplication)) {
+        throw const FormatException('Could not open the Meta signup page.');
+      }
+    } on FormatException catch (e) {
+      error = e.message;
+    } on TimeoutException {
+      error = t('The signup request took too long. Try again.');
+    } catch (_) {
+      error = t(
+        'Could not start WhatsApp signup. Check the connection and try again.',
+      );
+    }
+    _notify();
+  }
+
+  Future<void> refreshWhatsappAccount() async {
+    if (!connected) return;
+    try {
+      final response = await _http
+          .get(_url('/api/whatsapp/account'), headers: _headers)
+          .timeout(const Duration(seconds: 10));
+      final body = _responseBody(response);
+      whatsapp = {
+        ...whatsapp,
+        'doctor_account_connected': body['connected'] == true,
+        'doctor_phone_number': body['display_phone_number'] as String? ?? '',
+      };
+    } on FormatException catch (e) {
+      error = e.message;
+    } on TimeoutException {
+      error = t('Could not refresh the WhatsApp account status.');
+    } catch (_) {
+      error = t('Could not refresh the WhatsApp account status.');
+    }
+    _notify();
+  }
+
+  Future<void> disconnectWhatsappAccount() async {
+    if (!connected) return;
+    try {
+      final response = await _http
+          .post(
+            _url('/api/whatsapp/account/disconnect'),
+            headers: _headers,
+          )
+          .timeout(const Duration(seconds: 10));
+      _responseBody(response);
+      whatsapp = {
+        ...whatsapp,
+        'doctor_account_connected': false,
+        'doctor_phone_number': '',
+      };
+      error = null;
+    } on FormatException catch (e) {
+      error = e.message;
+    } on TimeoutException {
+      error = t('Could not disconnect the WhatsApp account. Try again.');
+    } catch (_) {
+      error = t('Could not disconnect the WhatsApp account. Try again.');
+    }
+    _notify();
   }
 
   Future<void> pickFile() async {
@@ -874,6 +1107,7 @@ class VoiceController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_appLinks?.cancel());
     _http.close();
     unawaited(_close().whenComplete(_recorder.dispose));
     super.dispose();

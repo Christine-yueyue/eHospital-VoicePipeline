@@ -11,6 +11,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import auth
+
 BACKEND_DIR = Path(__file__).resolve().parent
 
 
@@ -36,6 +38,7 @@ def initialize() -> None:
     with sqlite3.connect(db_path, timeout=10) as db:
         db.execute('''CREATE TABLE IF NOT EXISTS voice_feedback (
             id INTEGER PRIMARY KEY,
+            owner_id TEXT NOT NULL DEFAULT 'legacy',
             record_id TEXT,
             feedback_message TEXT,
             created_time TEXT NOT NULL,
@@ -51,6 +54,8 @@ def initialize() -> None:
             updated_time TEXT NOT NULL
         )''')
         columns = {row[1] for row in db.execute('PRAGMA table_info(voice_feedback)')}
+        if 'owner_id' not in columns:
+            db.execute("ALTER TABLE voice_feedback ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
         if 'source' not in columns:
             db.execute("ALTER TABLE voice_feedback ADD COLUMN source TEXT NOT NULL DEFAULT 'upload'")
             db.execute("UPDATE voice_feedback SET source='whatsapp' WHERE source_message_id IS NOT NULL AND source_message_id <> ''")
@@ -72,7 +77,20 @@ def initialize() -> None:
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         )''')
-        db.execute("INSERT OR IGNORE INTO app_settings(key, value) VALUES ('save_to_database', '1')")
+        settings_columns = {row[1] for row in db.execute('PRAGMA table_info(app_settings)')}
+        if 'owner_id' not in settings_columns:
+            db.execute('''ALTER TABLE app_settings RENAME TO app_settings_legacy''')
+            db.execute('''CREATE TABLE app_settings (
+                owner_id TEXT NOT NULL DEFAULT 'legacy',
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY(owner_id, key)
+            )''')
+            db.execute("""INSERT INTO app_settings(owner_id,key,value)
+                SELECT 'legacy',key,value FROM app_settings_legacy""")
+            db.execute('DROP TABLE app_settings_legacy')
+        db.execute("""INSERT OR IGNORE INTO app_settings(owner_id,key,value)
+            VALUES ('legacy','save_to_database','1')""")
         db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS
             idx_voice_feedback_source_message_id
             ON voice_feedback(source_message_id)
@@ -99,13 +117,15 @@ def store_audio(source_path: Path, *, extension: str, mime_type: str | None,
                 client_os_version: str | None = None,
                 client_app_version: str | None = None,
                 client_device_model: str | None = None,
-                client_is_simulator: bool | None = None) -> dict:
+                client_is_simulator: bool | None = None,
+                owner_id: str | None = None) -> dict:
     """Copy original bytes to a generated local filename and create a pending row.
 
     WhatsApp retries use the same hashed filename and source-message row. Manual
     uploads receive a fresh UUID filename and have no source message ID.
     """
     initialize()
+    owner_id = owner_id or auth.current_owner_id()
     suffix = extension.lower()
     if not re.fullmatch(r'\.[a-z0-9]{1,10}', suffix):
         suffix = '.audio'
@@ -143,19 +163,19 @@ def store_audio(source_path: Path, *, extension: str, mime_type: str | None,
                 client_platform=?, client_os_version=?, client_app_version=?,
                 client_device_model=?, client_is_simulator=?,
                 transcription_status='pending', last_error=NULL, updated_time=?
-                WHERE id=?''', (relative_path, mime_type, file_name, size_bytes,
+                WHERE id=? AND owner_id=?''', (relative_path, mime_type, file_name, size_bytes,
                                  client_platform, client_os_version, client_app_version,
                                  client_device_model, client_is_simulator,
-                                 now, record_id))
+                                 now, record_id, owner_id))
         else:
             cursor = db.execute('''INSERT INTO voice_feedback
-                (record_id, feedback_message, created_time, transcription_status,
+                (owner_id, record_id, feedback_message, created_time, transcription_status,
                  audio_path, audio_mime_type, audio_duration_seconds,
                  source_message_id, file_name, size_bytes, last_error, updated_time, source,
                  client_platform, client_os_version, client_app_version,
                  client_device_model, client_is_simulator)
-                VALUES (NULL, NULL, ?, 'pending', ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)''',
-                (created, relative_path, mime_type, source_message_id, file_name, size_bytes, now,
+                VALUES (?, NULL, NULL, ?, 'pending', ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)''',
+                (owner_id, created, relative_path, mime_type, source_message_id, file_name, size_bytes, now,
                  source, client_platform, client_os_version, client_app_version,
                  client_device_model, None if client_is_simulator is None
                  else int(client_is_simulator)))
@@ -164,40 +184,50 @@ def store_audio(source_path: Path, *, extension: str, mime_type: str | None,
             'size_bytes': size_bytes, 'audio_mime_type': mime_type}
 
 
-def _update(audio_path: str, *, status: str, feedback_message=None, error=None) -> None:
+def _update(audio_path: str, *, status: str, feedback_message=None, error=None,
+            owner_id: str | None = None) -> None:
     initialize()
+    owner_id = owner_id or auth.current_owner_id()
     with sqlite3.connect(database_path(), timeout=10) as db:
         db.execute('''UPDATE voice_feedback SET feedback_message=?, transcription_status=?,
-            last_error=?, updated_time=? WHERE audio_path=?''',
-            (feedback_message, status, error, utc_now(), audio_path))
+            last_error=?, updated_time=? WHERE audio_path=? AND owner_id=?''',
+            (feedback_message, status, error, utc_now(), audio_path, owner_id))
 
 
 def mark_completed(audio_path: str, transcript: str, translation: str | None = None,
-                   target_language: str | None = None) -> None:
+                   target_language: str | None = None,
+                   owner_id: str | None = None) -> None:
     initialize()
+    owner_id = owner_id or auth.current_owner_id()
     with sqlite3.connect(database_path(), timeout=10) as db:
         db.execute('''UPDATE voice_feedback SET feedback_message=?, transcription_status='completed',
             last_error=NULL, translation_message=COALESCE(?, translation_message),
-            target_language=COALESCE(?, target_language), updated_time=? WHERE audio_path=?''',
-            (transcript, translation, target_language, utc_now(), audio_path))
+            target_language=COALESCE(?, target_language), updated_time=?
+            WHERE audio_path=? AND owner_id=?''',
+            (transcript, translation, target_language, utc_now(), audio_path, owner_id))
 
 
-def mark_failed(audio_path: str, summary: str) -> None:
-    _update(audio_path, status='failed', error=summary[:240])
+def mark_failed(audio_path: str, summary: str, owner_id: str | None = None) -> None:
+    _update(audio_path, status='failed', error=summary[:240], owner_id=owner_id)
 
 
-def get_save_to_database() -> bool:
+def get_save_to_database(owner_id: str | None = None) -> bool:
     initialize()
+    owner_id = owner_id or auth.current_owner_id()
     with sqlite3.connect(database_path(), timeout=10) as db:
-        row = db.execute("SELECT value FROM app_settings WHERE key='save_to_database'").fetchone()
+        row = db.execute("SELECT value FROM app_settings WHERE owner_id=? AND key='save_to_database'",
+                         (owner_id,)).fetchone()
     return bool(row and row[0] == '1')
 
 
-def set_save_to_database(enabled: bool) -> bool:
+def set_save_to_database(enabled: bool, owner_id: str | None = None) -> bool:
     initialize()
+    owner_id = owner_id or auth.current_owner_id()
     with sqlite3.connect(database_path(), timeout=10) as db:
-        db.execute("INSERT INTO app_settings(key, value) VALUES ('save_to_database', ?) "
-                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", ('1' if enabled else '0',))
+        db.execute("""INSERT INTO app_settings(owner_id,key,value)
+            VALUES (?, 'save_to_database', ?)
+            ON CONFLICT(owner_id,key) DO UPDATE SET value=excluded.value""",
+            (owner_id, '1' if enabled else '0'))
     return enabled
 
 
@@ -206,22 +236,24 @@ def save_live_feedback(transcript: str, translation: str, target_language: str |
                        client_os_version: str | None = None,
                        client_app_version: str | None = None,
                        client_device_model: str | None = None,
-                       client_is_simulator: bool | None = None) -> int | None:
+                       client_is_simulator: bool | None = None,
+                       owner_id: str | None = None) -> int | None:
     """Save completed live text only while the global persistence setting is on."""
-    if not get_save_to_database():
+    owner_id = owner_id or auth.current_owner_id()
+    if not get_save_to_database(owner_id):
         return None
     initialize()
     now = utc_now()
     with sqlite3.connect(database_path(), timeout=10) as db:
         cursor = db.execute('''INSERT INTO voice_feedback
-            (record_id, feedback_message, created_time, transcription_status, audio_path,
+            (owner_id, record_id, feedback_message, created_time, transcription_status, audio_path,
              audio_mime_type, audio_duration_seconds, source_message_id, file_name,
              size_bytes, last_error, updated_time, source, translation_message, target_language,
              client_platform, client_os_version, client_app_version,
              client_device_model, client_is_simulator)
-            VALUES (NULL, ?, ?, 'completed', '', NULL, NULL, NULL, '', 0, NULL, ?, 'live', ?, ?,
+            VALUES (?, NULL, ?, ?, 'completed', '', NULL, NULL, NULL, '', 0, NULL, ?, 'live', ?, ?,
                     ?, ?, ?, ?, ?)''',
-            (transcript, now, now, translation, target_language, client_platform,
+            (owner_id, transcript, now, now, translation, target_language, client_platform,
              client_os_version, client_app_version, client_device_model,
              None if client_is_simulator is None else int(client_is_simulator)))
         return cursor.lastrowid

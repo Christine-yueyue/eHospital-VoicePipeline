@@ -21,6 +21,7 @@ load_dotenv(BASE_DIR / ".env")
 from services import (
     LANGUAGES, check_source_language, check_target, transcribe_audio, translate_text,
 )
+import auth
 from live import live_router
 from security import APIProtectionMiddleware
 import whatsapp
@@ -28,6 +29,7 @@ import voice_feedback
 import followup
 import scheduled_messages
 import external_api
+import whatsapp_signup
 
 ALLOWED_EXTENSIONS = {".ogg", ".opus", ".mp3", ".wav", ".m4a", ".webm"}
 CLIENT_METADATA_MAX_LENGTH = 100
@@ -46,6 +48,7 @@ LOCAL_DEV_ORIGIN_REGEX = r"^http://(?:localhost|127\.0\.0\.1)(?::\d+)?$"
 
 @asynccontextmanager
 async def lifespan(_app):
+    auth.initialize()
     tasks = [asyncio.create_task(whatsapp.worker()),
              asyncio.create_task(scheduled_messages.scheduler_worker())]
     try:
@@ -89,11 +92,13 @@ app.add_middleware(
     allow_origin_regex=LOCAL_DEV_ORIGIN_REGEX,
     allow_methods=["GET", "POST"], allow_headers=["Content-Type", "Authorization"],
 )
+app.include_router(auth.router)
 app.include_router(live_router)
 app.include_router(whatsapp.router)
 app.include_router(followup.router)
 app.include_router(scheduled_messages.router)
 app.include_router(external_api.router)
+app.include_router(whatsapp_signup.router)
 
 
 @app.exception_handler(StarletteHTTPException)
