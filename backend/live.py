@@ -14,7 +14,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from services import api_key, check_source_language, check_target
-from auth import authenticate_socket
+from auth import authenticate_socket, reset_current_owner, set_current_owner
 import voice_feedback
 
 live_router = APIRouter()
@@ -215,6 +215,7 @@ async def live(websocket: WebSocket):
     await websocket.accept()
     if not await authenticate_socket(websocket):
         return
+    owner_context = set_current_owner(websocket.state.owner_id)
     try:
         source_language = websocket.query_params.get("source_language", "") or None
         if source_language:
@@ -280,6 +281,7 @@ async def live(websocket: WebSocket):
     finally:
         with suppress(Exception):
             await websocket.close()
+        reset_current_owner(owner_context)
 
 
 async def _run_transcription_with_translation(websocket, upstream, key, target,

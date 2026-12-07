@@ -65,7 +65,7 @@ fi
 
 echo "Demo ready: http://127.0.0.1:5174"
 echo "Connection settings: http://127.0.0.1:8003"
-echo "Enter your local APP_ACCESS_TOKEN in the app. Keep this terminal open; Ctrl+C stops both services."
+echo "Sign in using an allowlisted phone and configured WhatsApp OTP template. Keep this terminal open; Ctrl+C stops both services."
 open http://127.0.0.1:5174 || true
 while kill -0 "$backend_pid" 2>/dev/null && kill -0 "$frontend_pid" 2>/dev/null; do
   sleep 2

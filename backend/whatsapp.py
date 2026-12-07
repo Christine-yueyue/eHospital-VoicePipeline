@@ -20,6 +20,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 import inbox
+import auth
 import followup
 import voice_feedback
 from services import LANGUAGES, transcribe_audio, translate_text
@@ -37,15 +38,20 @@ AUDIO_EXTENSIONS = {'audio/ogg': '.ogg', 'audio/opus': '.opus', 'audio/mpeg': '.
                     'audio/wav': '.wav', 'audio/x-wav': '.wav'}
 
 
-def settings() -> dict:
-    missing = [name for name in REQUIRED if not os.getenv(name, '').strip()]
+def settings(owner_id: str | None = None) -> dict:
+    account = auth.whatsapp_account(owner_id)
+    missing = [name for name in ('WHATSAPP_APP_SECRET', 'WHATSAPP_VERIFY_TOKEN',
+                                  'WHATSAPP_GRAPH_VERSION')
+               if not os.getenv(name, '').strip()]
+    if account is None:
+        missing.append('doctor_whatsapp_accounts')
     version = os.getenv('WHATSAPP_GRAPH_VERSION', '')
     target = os.getenv('WHATSAPP_TARGET_LANGUAGE', 'fr')
     invalid = []
     if version and not re.fullmatch(r'v\d+\.\d+', version):
         invalid.append('WHATSAPP_GRAPH_VERSION')
-    for name in ('WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_WABA_ID'):
-        value = os.getenv(name, '')
+    for name, value in (('WHATSAPP_PHONE_NUMBER_ID', account['phone_number_id'] if account else ''),
+                        ('WHATSAPP_WABA_ID', account['waba_id'] if account else '')):
         if value and not re.fullmatch(r'[0-9]+', value):
             invalid.append(name)
     if target not in LANGUAGES:
@@ -53,12 +59,14 @@ def settings() -> dict:
     return {'configured': not missing and not invalid,
             'missing': missing, 'invalid': invalid,
             'followup_template_configured': bool(os.getenv('WHATSAPP_FOLLOWUP_TEMPLATE_NAME','').strip()),
-            'target_language': target, 'retention_hours': 24}
+            'target_language': target, 'retention_hours': 24,
+            'connected': account is not None,
+            'display_phone_number': account.get('display_phone_number', '') if account else ''}
 
 
-def require_settings():
-    if not settings()['configured']:
-        raise HTTPException(503, 'Complete the WhatsApp settings in the backend .env file.')
+def require_settings(owner_id: str | None = None):
+    if not settings(owner_id)['configured']:
+        raise HTTPException(503, 'Connect a WhatsApp Business account and complete the backend Meta setup.')
 
 
 @router.get('/webhooks/whatsapp', response_class=PlainTextResponse)
@@ -77,18 +85,19 @@ async def verify(request: Request):
 
 
 def audio_events(payload: dict) -> list[dict]:
-    """Filter by WABA and phone ID; signed events can still target another number."""
+    """Route signed webhook events to the account that owns their phone ID."""
     events = []
     if payload.get('object') != 'whatsapp_business_account':
         return events
     for entry in payload.get('entry', []):
-        if entry.get('id') != os.getenv('WHATSAPP_WABA_ID'):
-            continue
+        waba_id = entry.get('id')
         for change in entry.get('changes', []):
             if change.get('field') != 'messages':
                 continue
             value = change.get('value', {})
-            if value.get('metadata', {}).get('phone_number_id') != os.getenv('WHATSAPP_PHONE_NUMBER_ID'):
+            phone_number_id = value.get('metadata', {}).get('phone_number_id')
+            owner_id = auth.owner_for_whatsapp_number(str(phone_number_id or ''), str(waba_id or ''))
+            if owner_id is None:
                 continue
             for message in value.get('messages', []):
                 if message.get('type') != 'audio':
@@ -116,7 +125,9 @@ def audio_events(payload: dict) -> list[dict]:
                 queue_id = message_id or str(uuid.uuid4())
                 events.append({'id': queue_id, 'message_id': message_id, 'media_id': media_id,
                                'kind': 'audio',
-                               'sender': sender or '', 'received_at': received_at})
+                               'sender': sender or '', 'received_at': received_at,
+                               'owner_id': owner_id, 'phone_number_id': phone_number_id,
+                               'waba_id': waba_id})
     return events
 
 
@@ -125,13 +136,14 @@ def text_events(payload: dict) -> list[dict]:
     events = []
     allowed = {v.strip() for v in os.getenv('WHATSAPP_ALLOWED_SENDERS', '').split(',') if v.strip()}
     for entry in payload.get('entry', []):
-        if entry.get('id') != os.getenv('WHATSAPP_WABA_ID'):
-            continue
+        waba_id = entry.get('id')
         for change in entry.get('changes', []):
             if change.get('field') != 'messages':
                 continue
             value = change.get('value', {})
-            if value.get('metadata', {}).get('phone_number_id') != os.getenv('WHATSAPP_PHONE_NUMBER_ID'):
+            phone_number_id = value.get('metadata', {}).get('phone_number_id')
+            owner_id = auth.owner_for_whatsapp_number(str(phone_number_id or ''), str(waba_id or ''))
+            if owner_id is None:
                 continue
             for message in value.get('messages', []):
                 sender = message.get('from', '')
@@ -152,32 +164,35 @@ def text_events(payload: dict) -> list[dict]:
                 if not isinstance(body, str) or len(body) > 4000:
                     continue
                 events.append({'sender': sender, 'message_id': message_id,
-                               'kind': 'text', 'body': body, 'received_at': created})
+                               'kind': 'text', 'body': body, 'received_at': created,
+                               'owner_id': owner_id})
     return events
 
 
 def status_events(payload: dict) -> list[dict]:
     events = []
     for entry in payload.get('entry', []):
-        if entry.get('id') != os.getenv('WHATSAPP_WABA_ID'):
-            continue
+        waba_id = entry.get('id')
         for change in entry.get('changes', []):
             if change.get('field') != 'messages':
                 continue
             value = change.get('value', {})
-            if value.get('metadata', {}).get('phone_number_id') != os.getenv('WHATSAPP_PHONE_NUMBER_ID'):
+            phone_number_id = value.get('metadata', {}).get('phone_number_id')
+            owner_id = auth.owner_for_whatsapp_number(str(phone_number_id or ''), str(waba_id or ''))
+            if owner_id is None:
                 continue
             for status in value.get('statuses', []):
                 identifier, state = status.get('id'), status.get('status')
                 if (isinstance(identifier, str) and len(identifier) <= 512
                         and state in {'sent','delivered','read','failed'}):
-                    events.append((identifier, state))
+                    events.append((identifier, state, owner_id))
     return events
 
 
 @router.post('/webhooks/whatsapp')
 async def receive(request: Request):
-    require_settings()
+    if not os.getenv('WHATSAPP_APP_SECRET', '').strip():
+        raise HTTPException(503, 'Complete the Meta webhook app secret on the backend.')
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
@@ -197,15 +212,15 @@ async def receive(request: Request):
         raise HTTPException(400, 'Invalid webhook payload.') from None
     # The SQLite transaction commits BEFORE acknowledgement. Slow media/model
     # work is handled by the worker, including recovery after a server restart.
-    count = inbox.enqueue(events, settings()['target_language'])
+    count = inbox.enqueue(events, os.getenv('WHATSAPP_TARGET_LANGUAGE', 'fr'))
     try:
         for event in events:
-            followup.record_inbound(event)
+            followup.record_inbound(event, event['owner_id'])
         inbound_text = text_events(payload)
         for event in inbound_text:
-            followup.receive_webhook_text(event)
-        for provider_id, state in status_events(payload):
-            followup.update_status(provider_id, state)
+            followup.receive_webhook_text(event, event['owner_id'])
+        for provider_id, state, owner_id in status_events(payload):
+            followup.update_status(provider_id, state, owner_id)
     except Exception:
         # The signed webhook is already durably queued. Meta retries will
         # reconcile deduplicated inbound IDs without exposing message details.
@@ -241,13 +256,16 @@ def check_media_response(response: httpx.Response, *, stage: str) -> None:
     response.raise_for_status()
 
 
-async def download_audio(media_id: str, directory: Path) -> Path:
-    token = os.environ['WHATSAPP_ACCESS_TOKEN']
+async def download_audio(media_id: str, directory: Path, account: dict | None = None) -> Path:
+    account = account or auth.whatsapp_account()
+    if account is None:
+        raise HTTPException(503, 'Connect a WhatsApp Business account before processing media.')
+    token = account['access_token']
     version = os.environ['WHATSAPP_GRAPH_VERSION']
     headers = {'Authorization': f'Bearer {token}'}
     async with httpx.AsyncClient(timeout=45, follow_redirects=False) as client:
         response = await client.get(f'https://graph.facebook.com/{version}/{media_id}',
-            params={'phone_number_id': os.environ['WHATSAPP_PHONE_NUMBER_ID']}, headers=headers)
+            params={'phone_number_id': account['phone_number_id']}, headers=headers)
         check_media_response(response, stage='metadata')
         metadata = response.json()
         url = urlparse(metadata['url'])
@@ -286,6 +304,8 @@ async def process_once() -> bool:
     message = inbox.claim()
     if not message:
         return False
+    owner_id = message['owner_id']
+    account = auth.whatsapp_account(owner_id)
     logger.info('WhatsApp message processing started.')
     transcript = message['transcript']
     feedback = None
@@ -293,59 +313,65 @@ async def process_once() -> bool:
         async with asyncio.timeout(240):
             if not transcript or not message.get('audio_path'):
                 with TemporaryDirectory(prefix='voice-whatsapp-') as directory:
-                    path = await download_audio(message['media_id'], Path(directory))
+                    if account is None:
+                        raise HTTPException(503, 'The WhatsApp sender account is no longer connected.')
+                    path = await download_audio(message['media_id'], Path(directory), account)
                     logger.info('WhatsApp audio downloaded and integrity checked (%d bytes).', path.stat().st_size)
                     mime_type = next((mime for mime, extension in AUDIO_EXTENSIONS.items()
                                       if extension == path.suffix.lower()), 'application/octet-stream')
-                    if voice_feedback.get_save_to_database():
+                    if voice_feedback.get_save_to_database(owner_id):
                         feedback = voice_feedback.store_audio(path, extension=path.suffix,
                             mime_type=mime_type, source_message_id=message.get('message_id'),
-                            created_time=message['created'], source='whatsapp')
+                            created_time=message['created'], source='whatsapp', owner_id=owner_id)
                         message['audio_path'] = feedback['audio_path']
                         inbox.set_audio_path(message, feedback['audio_path'])
                     if not transcript:
                         transcript_path = (voice_feedback.audio_directory() / feedback['file_name']) if feedback else path
                         transcript = await transcribe_audio(str(transcript_path))
                         logger.info('WhatsApp audio transcription succeeded.')
-            if message.get('audio_path') and voice_feedback.get_save_to_database():
-                voice_feedback.mark_completed(message['audio_path'], transcript)
+            if message.get('audio_path') and voice_feedback.get_save_to_database(owner_id):
+                voice_feedback.mark_completed(message['audio_path'], transcript, owner_id=owner_id)
             translation = await translate_text(transcript, message['target'])
         inbox.finish(message, status='completed', transcript=transcript, translation=translation)
-        if message.get('audio_path') and voice_feedback.get_save_to_database():
+        if message.get('audio_path') and voice_feedback.get_save_to_database(owner_id):
             voice_feedback.mark_completed(message['audio_path'], transcript, translation,
-                                          message['target'])
+                                          message['target'], owner_id)
         followup.complete_inbound(message.get('message_id'), transcript=transcript,
                                   translation=translation,
-                                  saved=voice_feedback.get_save_to_database())
+                                  saved=voice_feedback.get_save_to_database(owner_id),
+                                  owner_id=owner_id)
         logger.info('WhatsApp message processing completed.')
     except HTTPException as exc:
         followup.complete_inbound(message.get('message_id'), transcript=transcript,
-            translation='', saved=voice_feedback.get_save_to_database(), status='failed')
+            translation='', saved=voice_feedback.get_save_to_database(owner_id), status='failed',
+            owner_id=owner_id)
         if feedback and feedback.get('audio_path') and not transcript:
             try:
-                voice_feedback.mark_failed(feedback['audio_path'], 'Transcription could not be completed. Check provider settings and retry.')
+                voice_feedback.mark_failed(feedback['audio_path'], 'Transcription could not be completed. Check provider settings and retry.', owner_id)
             except Exception:
                 logger.warning('Voice feedback status could not be updated; retrying job.')
         inbox.finish(message, status='partial' if transcript else 'failed', transcript=transcript,
                      error=str(exc.detail), retry=exc.status_code == 429 or exc.status_code >= 500)
     except (httpx.HTTPError, TimeoutError):
         followup.complete_inbound(message.get('message_id'), transcript=transcript,
-            translation='', saved=voice_feedback.get_save_to_database(), status='failed')
+            translation='', saved=voice_feedback.get_save_to_database(owner_id), status='failed',
+            owner_id=owner_id)
         if feedback and feedback.get('audio_path') and not transcript:
             try:
-                voice_feedback.mark_failed(feedback['audio_path'], 'Transcription could not be completed. Check provider settings and retry.')
+                voice_feedback.mark_failed(feedback['audio_path'], 'Transcription could not be completed. Check provider settings and retry.', owner_id)
             except Exception:
                 logger.warning('Voice feedback status could not be updated; retrying job.')
         inbox.finish(message, status='partial' if transcript else 'failed', transcript=transcript,
                      error='Could not process this message. Check provider access and retry.', retry=True)
-    except Exception:
+    except Exception as exc:
         # Do not record provider responses, media URLs, tokens or voice content.
-        logger.warning('WhatsApp processing failed; private details omitted.')
+        logger.warning('WhatsApp processing failed; error_type=%s.', type(exc).__name__)
         followup.complete_inbound(message.get('message_id'), transcript=transcript,
-            translation='', saved=voice_feedback.get_save_to_database(), status='failed')
+            translation='', saved=voice_feedback.get_save_to_database(owner_id), status='failed',
+            owner_id=owner_id)
         if feedback and feedback.get('audio_path') and not transcript:
             try:
-                voice_feedback.mark_failed(feedback['audio_path'], 'Transcription could not be completed. Check backend settings and retry.')
+                voice_feedback.mark_failed(feedback['audio_path'], 'Transcription could not be completed. Check backend settings and retry.', owner_id)
             except Exception:
                 logger.warning('Voice feedback status could not be updated; retrying job.')
         inbox.finish(message, status='partial' if transcript else 'failed', transcript=transcript,
@@ -360,7 +386,7 @@ async def worker():
             if time.time() >= next_cleanup:
                 inbox.expire_results()
                 next_cleanup = time.time() + 60
-            if not settings()['configured'] or not await process_once():
+            if not await process_once():
                 await asyncio.sleep(1)
         except asyncio.CancelledError:
             raise

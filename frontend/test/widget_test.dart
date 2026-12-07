@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:voice_notes/main.dart';
+import 'package:voice_notes/voice_controller.dart';
 
 void main() {
   testWidgets('language selector switches the page to Arabic RTL', (
@@ -10,7 +12,22 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.pumpWidget(const VoiceNotesApp());
+    final controller = VoiceController()..connected = true;
+    await tester.pumpWidget(
+      ListenableBuilder(
+        listenable: controller,
+        builder: (context, _) => MaterialApp(
+          locale: Locale(controller.localeCode),
+          supportedLocales: const [Locale('en'), Locale('fr'), Locale('ar')],
+          localizationsDelegates: const [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          home: VoiceHome(controller: controller),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
 
     expect(find.text('Your voice, in two languages.'), findsOneWidget);
@@ -39,6 +56,7 @@ void main() {
     expect(tester.takeException(), isNull);
 
     await tester.pumpWidget(const SizedBox());
+    controller.dispose();
     await tester.pumpAndSettle();
   });
 }

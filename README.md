@@ -2,7 +2,7 @@
 
 v3 is a separate copy of the v2 Flutter + FastAPI app. It keeps file upload, English/French translation, and live microphone modes, and adds a generated iOS/Xcode project, a protected server connection screen, a WhatsApp voice-message inbox, Meta webhook signature verification, WABA/phone-number filtering, authenticated media checks, a durable SQLite queue, retries, crash recovery, 24-hour retention, and delete actions.
 
-The app never contains OpenAI or Meta credentials. The iOS app only receives the separate `APP_ACCESS_TOKEN` used to access this backend.
+The app never contains OpenAI or Meta credentials. Doctors sign in with a phone number and a short-lived OTP session; the backend derives each doctor's owner ID from that session. `APP_ACCESS_TOKEN` remains only as an optional legacy credential for data assigned to the `legacy` owner.
 
 v3.3 adds a global WhatsApp assistant from a floating chat button in the lower right on existing screens. The assistant can find/create contacts, prepare and send a confirmed follow-up invitation, and show incoming replies in the conversation. Outbound sending requires a Meta-approved `WHATSAPP_FOLLOWUP_TEMPLATE_NAME` with English and French variants configured in the WABA. The app will not send until a contact's permission is recorded and the operator confirms the invitation.
 
@@ -31,7 +31,7 @@ python -m pip install -r requirements-dev.txt
 python ../scripts/init_env.py
 ```
 
-Edit the private `backend/.env` locally and set an active `OPENAI_API_KEY`. The init script generates the separate `APP_ACCESS_TOKEN` and `WHATSAPP_VERIFY_TOKEN`; it does not overwrite an existing `.env`. For the WhatsApp inbox, also fill the `WHATSAPP_*` settings using the [Meta setup steps](docs/LOCAL_META_SETUP.md#4-set-up-the-meta-app-and-whatsapp-account). Do not commit `.env`, paste credentials into issues or chat, or put them in Flutter `--dart-define` arguments.
+Edit the private `backend/.env` locally and set an active `OPENAI_API_KEY`. The init script generates the session-signing secret, WhatsApp token-encryption key, legacy app token, and webhook verify token; it does not overwrite an existing `.env`. Configure `DOCTOR_ALLOWED_PHONES` and the approved WhatsApp OTP template before enabling sign-in. For per-doctor WhatsApp numbers, configure Meta Embedded Signup and the iOS Universal Link settings described in the [local and Meta setup guide](docs/LOCAL_META_SETUP.md#doctor-login-and-per-doctor-whatsapp). Do not commit `.env`, paste credentials into issues or chat, or put backend secrets in Flutter `--dart-define` arguments.
 
 Start the backend from `backend/`:
 
@@ -46,7 +46,7 @@ flutter pub get
 flutter run -d web-server --web-hostname 127.0.0.1 --web-port 5174
 ```
 
-Open `http://127.0.0.1:5174`. In **Connection settings**, enter `http://127.0.0.1:8003` and the `APP_ACCESS_TOKEN` from your private `backend/.env`. For the deployed backend, the app defaults to `https://ehospitalbackend.com/voice`; the `/voice` path is supported and preserved for API and WebSocket requests. Check `http://127.0.0.1:8003/health` if the local app cannot connect. Upload and live microphone features need the OpenAI key; receiving real WhatsApp voice notes additionally needs the Meta configuration and a public HTTPS callback. Stop each program with Ctrl+C in its terminal.
+Open `http://127.0.0.1:5174`. Sign in with an allowlisted phone number; OTP delivery uses the configured Meta WhatsApp sender. For the deployed backend, the app defaults to `https://ehospitalbackend.com/voice`; the `/voice` path is supported and preserved for API and WebSocket requests. Check `http://127.0.0.1:8003/health` if the local app cannot connect. Upload and live microphone features need the OpenAI key; per-doctor WhatsApp linking additionally needs approved Meta Embedded Signup access and public HTTPS Universal Link configuration. Stop each program with Ctrl+C in its terminal.
 
 ## Local backend setup
 
@@ -58,11 +58,11 @@ python -m pip install -r requirements-dev.txt
 python ../scripts/init_env.py
 ```
 
-The helper creates `backend/.env` with mode `0600` and generates separate values for `APP_ACCESS_TOKEN` and `WHATSAPP_VERIFY_TOKEN` without printing them. Then edit `backend/.env` locally: set `OPENAI_API_KEY` and the Meta values listed below. The helper exits without changing an existing `.env`.
+The helper creates `backend/.env` with mode `0600` and generates separate values for `APP_SESSION_SECRET`, `WHATSAPP_TOKEN_ENCRYPTION_KEY`, the legacy-only `APP_ACCESS_TOKEN`, and `WHATSAPP_VERIFY_TOKEN` without printing them. Then edit `backend/.env` locally: set `OPENAI_API_KEY`, `DOCTOR_ALLOWED_PHONES`, and the Meta values listed below. The helper exits without changing an existing `.env`.
 
-To start from the example file instead, use `cp .env.example .env` and fill the required values locally. Generate distinct random values for `APP_ACCESS_TOKEN` and `WHATSAPP_VERIFY_TOKEN`; never reuse either provider token for these settings. Do not commit `.env` or paste its values into the app or chat.
+To start from the example file instead, use `cp .env.example .env` and fill the required values locally. Generate separate random values for `APP_SESSION_SECRET` (at least 32 characters) and the 32-byte URL-safe base64 `WHATSAPP_TOKEN_ENCRYPTION_KEY`; never reuse a provider token for these settings. `APP_ACCESS_TOKEN` is not used for doctor sign-in. Do not commit `.env` or paste its values into the app or chat.
 
-`OPENAI_API_KEY` is a separate OpenAI Platform API key. `APP_ACCESS_TOKEN` only protects this app, and `WHATSAPP_ACCESS_TOKEN` only calls Meta's WhatsApp API; neither one can transcribe or translate audio.
+`OPENAI_API_KEY` is a separate OpenAI Platform API key. `APP_SESSION_SECRET` signs doctor sessions, `WHATSAPP_TOKEN_ENCRYPTION_KEY` encrypts each doctor's Meta token at rest, and `WHATSAPP_ACCESS_TOKEN` is the clinic sender used for OTP/legacy flows; none can transcribe or translate audio.
 
 If this checkout sits beside the older project and its `.env` is one directory above the checkout, the helper can copy only the existing OpenAI key and model settings:
 
@@ -123,13 +123,19 @@ Set these values in `backend/.env`:
 
 ```text
 OPENAI_API_KEY
-APP_ACCESS_TOKEN
+APP_SESSION_SECRET
+DOCTOR_ALLOWED_PHONES
+WHATSAPP_TOKEN_ENCRYPTION_KEY
 WHATSAPP_ACCESS_TOKEN
 WHATSAPP_PHONE_NUMBER_ID
 WHATSAPP_WABA_ID
 WHATSAPP_APP_SECRET
 WHATSAPP_VERIFY_TOKEN
 WHATSAPP_GRAPH_VERSION
+WHATSAPP_OTP_TEMPLATE_NAME
+WHATSAPP_OTP_TEMPLATE_LANGUAGE
+WHATSAPP_APP_ID
+WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID
 WHATSAPP_TARGET_LANGUAGE
 WHATSAPP_FOLLOWUP_TEMPLATE_NAME
 WHATSAPP_ALLOWED_SENDERS
@@ -137,6 +143,8 @@ ASSISTANT_MODEL
 ```
 
 `WHATSAPP_GRAPH_VERSION` must use the version shown in Meta API Setup (for example, the `vNN.N` format). `WHATSAPP_TARGET_LANGUAGE` defaults to `fr`. Set `WHATSAPP_ALLOWED_SENDERS` to the personal/test sender number as country code plus digits, without `+`, spaces, or hyphens. This allowlist is optional in code, but leaving it empty accepts any sender whose message arrives for the configured WABA and phone number. Keep `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`, and `WHATSAPP_VERIFY_TOKEN` private. The verify token in Meta must exactly match the value in `backend/.env`.
+
+Doctor login requires an approved WhatsApp Authentication template and allowlisted E.164 phone numbers. After login, **Connect My WhatsApp Business** uses Meta Embedded Signup to connect each doctor's own number. The Meta token stays on the backend, encrypted with `WHATSAPP_TOKEN_ENCRYPTION_KEY`; the iOS Universal Link additionally requires the Apple Team ID, domain association file, and Meta Tech Provider permissions. See [the setup guide](docs/LOCAL_META_SETUP.md#doctor-login-and-per-doctor-whatsapp). Old shared clinic records stay under the `legacy` owner.
 
 The v3.3 assistant also requires `ASSISTANT_MODEL` (defaults to `gpt-4.1-mini`) and an approved WhatsApp template in `WHATSAPP_FOLLOWUP_TEMPLATE_NAME`. The sending phone, WABA ID, and approved template must all belong to the same Meta account. The assistant checks the exact language and approved template, supports a static text body or a single `{{1}}` contact-name parameter, and previews the approved text before asking for confirmation. The contact's permission and optional sender allowlist must also permit sending.
 

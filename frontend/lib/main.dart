@@ -23,6 +23,12 @@ class _VoiceNotesAppState extends State<VoiceNotesApp> {
   final navigatorKey = GlobalKey<NavigatorState>();
 
   @override
+  void initState() {
+    super.initState();
+    unawaited(controller.initialize());
+  }
+
+  @override
   void dispose() {
     controller.dispose();
     super.dispose();
@@ -50,11 +56,13 @@ class _VoiceNotesAppState extends State<VoiceNotesApp> {
           border: OutlineInputBorder(),
         ),
       ),
-      home: AssistantOverlay(
-        controller: controller,
-        navigatorKey: navigatorKey,
-        child: VoiceHome(controller: controller),
-      ),
+      home: controller.connected
+          ? AssistantOverlay(
+              controller: controller,
+              navigatorKey: navigatorKey,
+              child: VoiceHome(controller: controller),
+            )
+          : ConnectionPage(controller: controller),
     ),
   );
 }
@@ -74,16 +82,6 @@ class _VoiceHomeState extends State<VoiceHome> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    // Local demo builds can pass APP_ACCESS_TOKEN with --dart-define. This
-    // keeps the token out of source control while allowing the simulator demo
-    // to start connected. Production builds leave this empty and use the
-    // connection form instead.
-    const demoToken = String.fromEnvironment('APP_ACCESS_TOKEN');
-    if (demoToken.isNotEmpty) {
-      unawaited(controller.connectToBackend(controller.baseUrl, demoToken));
-    } else {
-      unawaited(controller.loadConfig());
-    }
   }
 
   @override

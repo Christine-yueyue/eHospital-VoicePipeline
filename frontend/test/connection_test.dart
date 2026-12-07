@@ -72,7 +72,7 @@ void main() {
       );
       expect(controller.connected, isTrue);
       controller.transcript = 'private';
-      controller.disconnect();
+      await controller.disconnect();
       expect(controller.connected, isFalse);
       expect(controller.transcript, isEmpty);
       controller.dispose();
@@ -105,33 +105,34 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('Wrong token leaves app disconnected and shows a useful error', (
-    tester,
-  ) async {
-    final controller = VoiceController(
-      client: MockClient(
-        (request) async => http.Response(
-          jsonEncode({'error': 'Enter the correct app access token.'}),
-          401,
+  testWidgets(
+    'Rejected OTP request leaves the app signed out and explains why',
+    (tester) async {
+      final controller = VoiceController(
+        client: MockClient(
+          (request) async => http.Response(
+            jsonEncode({'error': 'Phone number is not allowed.'}),
+            401,
+          ),
         ),
-      ),
-    );
-    await tester.pumpWidget(
-      MaterialApp(home: ConnectionPage(controller: controller)),
-    );
-    await tester.enterText(
-      find.byType(TextField).at(0),
-      'https://voice.example.com',
-    );
-    await tester.enterText(find.byType(TextField).at(1), 'wrong');
-    await tester.tap(find.text('Connect'));
-    await tester.pumpAndSettle();
-    expect(find.text('Enter the correct app access token.'), findsOneWidget);
-    expect(controller.connected, isFalse);
-    await tester.pumpWidget(const SizedBox());
-    controller.dispose();
-    await tester.pumpAndSettle();
-  });
+      );
+      await tester.pumpWidget(
+        MaterialApp(home: ConnectionPage(controller: controller)),
+      );
+      await tester.enterText(
+        find.byType(TextField).at(0),
+        'https://voice.example.com',
+      );
+      await tester.enterText(find.byType(TextField).at(1), '+14165550123');
+      await tester.tap(find.text('Send verification code'));
+      await tester.pumpAndSettle();
+      expect(find.text('Phone number is not allowed.'), findsOneWidget);
+      expect(controller.connected, isFalse);
+      await tester.pumpWidget(const SizedBox());
+      controller.dispose();
+      await tester.pumpAndSettle();
+    },
+  );
 
   testWidgets('Rejects v2 before enabling app actions', (tester) async {
     final controller = VoiceController(

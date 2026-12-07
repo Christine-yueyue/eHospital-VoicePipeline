@@ -11,7 +11,10 @@ Wait until the professor's server and production database are ready, then deploy
 3. Create a dedicated production environment and a private secrets store. Never commit `.env`, API keys, access tokens, or database files.
 4. Deploy the FastAPI backend and configure:
    - `OPENAI_API_KEY`
-   - `APP_ACCESS_TOKEN`
+   - `APP_SESSION_SECRET`, `DOCTOR_ALLOWED_PHONES`, and `WHATSAPP_TOKEN_ENCRYPTION_KEY`
+   - Approved WhatsApp OTP template and clinic sender settings
+   - Meta Embedded Signup app/configuration IDs, Tech Provider permissions, and iOS Universal Link/AASA settings
+   - Optional `APP_ACCESS_TOKEN` only if legacy-owner access is still required
    - WhatsApp access token, app secret, verify token, WABA ID, phone number ID, and Graph version
    - model and target-language settings
    - database and audio storage paths

@@ -14,33 +14,37 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 import voice_feedback
+import auth
 from whatsapp_templates import check_meta_response, template_payload, template_preview, verify_template
 
 router = APIRouter(prefix='/api/whatsapp', tags=['WhatsApp assistant'])
 
 
-def _database():
+def _database(*, foreign_keys=True):
     voice_feedback.initialize()
     db = sqlite3.connect(voice_feedback.database_path(), timeout=10)
     db.row_factory = sqlite3.Row
-    db.execute('PRAGMA foreign_keys=ON')
+    db.execute(f'PRAGMA foreign_keys={"ON" if foreign_keys else "OFF"}')
     return db
 
 
 def initialize():
-    with _database() as db:
+    with _database(foreign_keys=False) as db:
         db.executescript('''
             CREATE TABLE IF NOT EXISTS wa_contacts (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL,
-                wa_id TEXT NOT NULL UNIQUE, language TEXT NOT NULL DEFAULT 'en',
+                wa_id TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT 'legacy',
+                language TEXT NOT NULL DEFAULT 'en',
                 consent TEXT NOT NULL DEFAULT 'unknown'
                     CHECK(consent IN ('unknown','granted','revoked')),
                 consent_source TEXT NOT NULL DEFAULT '',
-                created REAL NOT NULL, updated REAL NOT NULL
+                created REAL NOT NULL, updated REAL NOT NULL,
+                UNIQUE(owner_id, wa_id)
             );
             CREATE TABLE IF NOT EXISTS wa_followup_tasks (
                 id TEXT PRIMARY KEY,
                 contact_id TEXT NOT NULL REFERENCES wa_contacts(id),
+                owner_id TEXT NOT NULL DEFAULT 'legacy',
                 title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft'
                     CHECK(status IN ('draft','waiting','review','done','cancelled')),
                 target_language TEXT NOT NULL DEFAULT 'fr',
@@ -50,6 +54,7 @@ def initialize():
                 ON wa_followup_tasks(contact_id, status);
             CREATE TABLE IF NOT EXISTS wa_followup_messages (
                 id TEXT PRIMARY KEY, contact_id TEXT NOT NULL REFERENCES wa_contacts(id),
+                owner_id TEXT NOT NULL DEFAULT 'legacy',
                 task_id TEXT REFERENCES wa_followup_tasks(id),
                 direction TEXT NOT NULL CHECK(direction IN ('inbound','outbound')),
                 kind TEXT NOT NULL CHECK(kind IN ('template','text','audio')),
@@ -60,9 +65,33 @@ def initialize():
             CREATE INDEX IF NOT EXISTS idx_wa_followup_message_time
                 ON wa_followup_messages(created);
         ''')
+        contact_columns = {row[1] for row in db.execute('PRAGMA table_info(wa_contacts)')}
+        if 'owner_id' not in contact_columns:
+                db.execute('''CREATE TABLE wa_contacts_new (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, wa_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL DEFAULT 'legacy', language TEXT NOT NULL DEFAULT 'en',
+                    consent TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK(consent IN ('unknown','granted','revoked')),
+                    consent_source TEXT NOT NULL DEFAULT '',
+                    created REAL NOT NULL, updated REAL NOT NULL,
+                    UNIQUE(owner_id, wa_id)
+                )''')
+                db.execute('''INSERT INTO wa_contacts_new
+                    (id,name,wa_id,owner_id,language,consent,consent_source,created,updated)
+                    SELECT id,name,wa_id,'legacy',language,consent,consent_source,created,updated
+                    FROM wa_contacts''')
+                db.execute('DROP TABLE wa_contacts')
+                db.execute('ALTER TABLE wa_contacts_new RENAME TO wa_contacts')
+        for table in ('wa_followup_tasks', 'wa_followup_messages'):
+                columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+                if 'owner_id' not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
         columns = {row[1] for row in db.execute('PRAGMA table_info(wa_followup_tasks)')}
         if 'template_snapshot' not in columns:
-            db.execute("ALTER TABLE wa_followup_tasks ADD COLUMN template_snapshot TEXT NOT NULL DEFAULT ''")
+                db.execute("ALTER TABLE wa_followup_tasks ADD COLUMN template_snapshot TEXT NOT NULL DEFAULT ''")
+        db.execute('CREATE INDEX IF NOT EXISTS idx_wa_contacts_owner_phone ON wa_contacts(owner_id,wa_id)')
+        db.execute('CREATE INDEX IF NOT EXISTS idx_wa_followup_owner_status ON wa_followup_tasks(owner_id,status)')
+        db.execute('CREATE INDEX IF NOT EXISTS idx_wa_message_owner_time ON wa_followup_messages(owner_id,created)')
 
 
 def _digits(value: str) -> str:
@@ -78,23 +107,28 @@ def _contact(row):
 
 def list_contacts():
     initialize()
+    owner_id = auth.current_owner_id()
     with _database() as db:
-        rows = db.execute('SELECT * FROM wa_contacts ORDER BY name COLLATE NOCASE').fetchall()
+        rows = db.execute('SELECT * FROM wa_contacts WHERE owner_id=? ORDER BY name COLLATE NOCASE',
+                          (owner_id,)).fetchall()
     return [_contact(row) for row in rows]
 
 
 def list_tasks():
     initialize()
+    owner_id = auth.current_owner_id()
     with _database() as db:
         rows = db.execute('''SELECT t.*, c.name AS contact_name, c.wa_id, c.consent
             FROM wa_followup_tasks t JOIN wa_contacts c ON c.id=t.contact_id
+            WHERE t.owner_id=?
             ORDER BY CASE t.status WHEN 'review' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END,
-            t.created DESC LIMIT 100''').fetchall()
+            t.created DESC LIMIT 100''', (owner_id,)).fetchall()
     return [{**dict(row), 'phone': '+' + row['wa_id']} for row in rows]
 
 
 def create_contact(name: str, phone: str, *, language='en', consent='unknown', consent_source=''):
     initialize()
+    owner_id = auth.current_owner_id()
     name = name.strip()
     if not name or len(name) > 100:
         raise HTTPException(400, 'Enter a contact name of 1 to 100 characters.')
@@ -109,9 +143,9 @@ def create_contact(name: str, phone: str, *, language='en', consent='unknown', c
     try:
         with _database() as db:
             db.execute('''INSERT INTO wa_contacts
-                (id,name,wa_id,language,consent,consent_source,created,updated)
-                VALUES(?,?,?,?,?,?,?,?)''',
-                (identifier, name, wa_id, language, consent, consent_source[:240], now, now))
+                (id,name,wa_id,owner_id,language,consent,consent_source,created,updated)
+                VALUES(?,?,?,?,?,?,?,?,?)''',
+                (identifier, name, wa_id, owner_id, language, consent, consent_source[:240], now, now))
     except sqlite3.IntegrityError:
         raise HTTPException(409, 'A contact with this WhatsApp number already exists.') from None
     return next(c for c in list_contacts() if c['id'] == identifier)
@@ -131,6 +165,7 @@ def _find_contact(name: str):
 
 def create_task(contact_id: str, title: str, target_language='fr'):
     initialize()
+    owner_id = auth.current_owner_id()
     title = title.strip()
     if not title or len(title) > 160:
         raise HTTPException(400, 'Enter a task title of 1 to 160 characters.')
@@ -138,27 +173,31 @@ def create_task(contact_id: str, title: str, target_language='fr'):
         raise HTTPException(400, 'Choose English or French as the translation language.')
     task_id = str(uuid.uuid4())
     with _database() as db:
-        contact = db.execute('SELECT id FROM wa_contacts WHERE id=?', (contact_id,)).fetchone()
+        contact = db.execute('SELECT id FROM wa_contacts WHERE id=? AND owner_id=?',
+                             (contact_id, owner_id)).fetchone()
         if not contact:
             raise HTTPException(404, 'Contact not found.')
         active = db.execute('''SELECT id FROM wa_followup_tasks WHERE contact_id=?
-            AND status IN ('waiting','review') LIMIT 1''', (contact_id,)).fetchone()
+            AND owner_id=? AND status IN ('waiting','review') LIMIT 1''',
+            (contact_id,owner_id)).fetchone()
         if active:
             raise HTTPException(409, 'This contact already has a follow-up awaiting review.')
-        db.execute('''INSERT INTO wa_followup_tasks(id,contact_id,title,target_language,created)
-            VALUES(?,?,?,?,?)''', (task_id, contact_id, title, target_language, time.time()))
+        db.execute('''        INSERT INTO wa_followup_tasks(id,contact_id,owner_id,title,target_language,created)
+        VALUES(?,?,?,?,?,?)''', (task_id, contact_id, owner_id, title, target_language, time.time()))
     return next(t for t in list_tasks() if t['id'] == task_id)
 
 
 def task_messages(task_id: str):
     initialize()
+    owner_id = auth.current_owner_id()
     with _database() as db:
-        task = db.execute('SELECT 1 FROM wa_followup_tasks WHERE id=?', (task_id,)).fetchone()
+        task = db.execute('SELECT 1 FROM wa_followup_tasks WHERE id=? AND owner_id=?',
+                          (task_id, owner_id)).fetchone()
         if not task:
             raise HTTPException(404, 'Follow-up not found.')
         rows = db.execute('''SELECT id,task_id,direction,kind,status,body,transcript,
-            translation,created FROM wa_followup_messages WHERE task_id=? ORDER BY created''',
-            (task_id,)).fetchall()
+            translation,created FROM wa_followup_messages WHERE task_id=? AND owner_id=? ORDER BY created''',
+            (task_id, owner_id)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -196,8 +235,9 @@ class TaskAction(BaseModel):
 @router.get('/assistant/config')
 async def assistant_config():
     initialize()
-    configured = all(os.getenv(key, '').strip() for key in (
-        'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_GRAPH_VERSION'))
+    owner_id = auth.current_owner_id()
+    configured = auth.whatsapp_account(owner_id) is not None
+    configured = configured and bool(os.getenv('WHATSAPP_GRAPH_VERSION', '').strip())
     template_ready = False
     template_error = ''
     try:
@@ -206,7 +246,8 @@ async def assistant_config():
     except HTTPException as exc:
         template_error = str(exc.detail)
     with _database() as db:
-        unread = db.execute("SELECT COUNT(*) FROM wa_followup_tasks WHERE status='review'").fetchone()[0]
+        unread = db.execute("SELECT COUNT(*) FROM wa_followup_tasks WHERE owner_id=? AND status='review'",
+                            (owner_id,)).fetchone()[0]
     return {'available': bool(os.getenv('OPENAI_API_KEY', '').strip()),
             'whatsapp_configured': configured, 'template_ready': template_ready,
             'template_error': template_error,
@@ -216,13 +257,14 @@ async def assistant_config():
 @router.get('/assistant/activity')
 async def assistant_activity():
     initialize()
+    owner_id = auth.current_owner_id()
     with _database() as db:
         rows = db.execute('''SELECT m.id,m.task_id,m.direction,m.kind,m.status,m.body,
             m.transcript,m.translation,m.created,c.name AS contact_name,
             t.title AS task_title FROM wa_followup_messages m
             JOIN wa_contacts c ON c.id=m.contact_id
             LEFT JOIN wa_followup_tasks t ON t.id=m.task_id
-            ORDER BY m.created DESC LIMIT 30''').fetchall()
+            WHERE m.owner_id=? ORDER BY m.created DESC LIMIT 30''', (owner_id,)).fetchall()
     return {'contacts': list_contacts(), 'tasks': list_tasks(),
             'messages': [dict(row) for row in reversed(rows)]}
 
@@ -252,9 +294,10 @@ async def followups_messages(task_id: str):
 @router.post('/followups/complete')
 async def followups_complete(action: TaskAction):
     initialize()
+    owner_id = auth.current_owner_id()
     with _database() as db:
         result = db.execute('''UPDATE wa_followup_tasks SET status='done',completed=?
-            WHERE id=? AND status='review' ''', (time.time(), action.id))
+            WHERE id=? AND owner_id=? AND status='review' ''', (time.time(), action.id, owner_id))
         if not result.rowcount:
             raise HTTPException(409, 'Only a follow-up awaiting review can be completed.')
     return {'success': True}
@@ -348,14 +391,17 @@ async def assistant_message(turn: AssistantInput):
                 if not reason:
                     try:
                         verified = await verify_template(contact['language'])
+                        account = auth.whatsapp_account()
+                        if account is None:
+                            raise HTTPException(503, 'Connect a WhatsApp Business account before sending.')
                         preview = template_preview(verified, contact['name'])
                         snapshot = json.dumps({
                             'template': verified, 'preview': preview,
-                            'phone_id': os.environ['WHATSAPP_PHONE_NUMBER_ID'].strip(),
-                            'waba_id': os.environ['WHATSAPP_WABA_ID'].strip()}, sort_keys=True)
+                            'phone_id': account['phone_number_id'],
+                            'waba_id': account['waba_id']}, sort_keys=True)
                         with _database() as db:
-                            db.execute('UPDATE wa_followup_tasks SET template_snapshot=? WHERE id=?',
-                                       (snapshot, task['id']))
+                            db.execute('UPDATE wa_followup_tasks SET template_snapshot=? WHERE id=? AND owner_id=?',
+                                       (snapshot, task['id'], auth.current_owner_id()))
                     except HTTPException as exc:
                         reason = str(exc.detail)
                 can_send = not reason and verified is not None
@@ -396,9 +442,12 @@ async def contacts_consent(change: ContactConsentInput):
     if change.consent=='granted' and not source:
         raise HTTPException(400, 'Record where contact permission was obtained.')
     initialize()
+    owner_id = auth.current_owner_id()
     with _database() as db:
-        result=db.execute('UPDATE wa_contacts SET consent=?,consent_source=?,updated=? WHERE id=?',
-                          (change.consent,source or 'Updated at the contact’s request',time.time(),change.id))
+        result=db.execute('''UPDATE wa_contacts SET consent=?,consent_source=?,updated=?
+            WHERE id=? AND owner_id=?''',
+                          (change.consent,source or 'Updated at the contact’s request',
+                           time.time(),change.id,owner_id))
         if not result.rowcount:
             raise HTTPException(404,'Contact not found.')
     return {'success':True}
@@ -407,15 +456,17 @@ async def contacts_consent(change: ContactConsentInput):
 @router.post('/followups/send')
 async def followups_send(action: SendAction):
     initialize()
-    if not all(os.getenv(key, '').strip() for key in (
-            'WHATSAPP_ACCESS_TOKEN','WHATSAPP_PHONE_NUMBER_ID','WHATSAPP_GRAPH_VERSION')):
+    owner_id = auth.current_owner_id()
+    account = auth.whatsapp_account(owner_id)
+    if not account or not os.getenv('WHATSAPP_GRAPH_VERSION', '').strip():
         raise HTTPException(503, 'Complete the WhatsApp Meta configuration before sending.')
     template = os.getenv('WHATSAPP_FOLLOWUP_TEMPLATE_NAME','').strip()
     if not re.fullmatch(r'[a-z0-9_]{1,512}', template):
         raise HTTPException(503, 'Configure an approved WhatsApp follow-up template in backend/.env.')
     with _database() as db:
         draft = db.execute('''SELECT t.*,c.name,c.language FROM wa_followup_tasks t
-            JOIN wa_contacts c ON c.id=t.contact_id WHERE t.id=?''', (action.task_id,)).fetchone()
+            JOIN wa_contacts c ON c.id=t.contact_id
+            WHERE t.id=? AND t.owner_id=?''', (action.task_id,owner_id)).fetchone()
     if not draft:
         raise HTTPException(404, 'Follow-up not found.')
     if not draft['template_snapshot']:
@@ -423,14 +474,15 @@ async def followups_send(action: SendAction):
     verified = await verify_template(draft['language'])
     snapshot = json.dumps({
         'template': verified, 'preview': template_preview(verified, draft['name']),
-        'phone_id': os.environ['WHATSAPP_PHONE_NUMBER_ID'].strip(),
-        'waba_id': os.environ['WHATSAPP_WABA_ID'].strip()}, sort_keys=True)
+        'phone_id': account['phone_number_id'],
+        'waba_id': account['waba_id']}, sort_keys=True)
     if snapshot != draft['template_snapshot']:
         raise HTTPException(409, 'The sending account or template has changed. Create a fresh draft and review its preview before sending.')
     with _database() as db:
         db.execute('BEGIN IMMEDIATE')
         task = db.execute('''SELECT t.*,c.wa_id,c.name,c.consent,c.language FROM wa_followup_tasks t
-            JOIN wa_contacts c ON c.id=t.contact_id WHERE t.id=?''', (action.task_id,)).fetchone()
+            JOIN wa_contacts c ON c.id=t.contact_id
+            WHERE t.id=? AND t.owner_id=?''', (action.task_id,owner_id)).fetchone()
         if not task:
             raise HTTPException(404, 'Follow-up not found.')
         if task['status'] != 'draft' or task['consent'] != 'granted':
@@ -442,19 +494,20 @@ async def followups_send(action: SendAction):
         if allowed and task['wa_id'] not in allowed:
             raise HTTPException(403, 'This recipient is outside WHATSAPP_ALLOWED_SENDERS and cannot reply to the current setup.')
         existing = db.execute('''SELECT status FROM wa_followup_messages
-            WHERE task_id=? AND direction='outbound' ''', (action.task_id,)).fetchone()
+            WHERE task_id=? AND owner_id=? AND direction='outbound' ''',
+            (action.task_id,owner_id)).fetchone()
         if existing:
             raise HTTPException(409, 'This invitation already has a send attempt; check its status before acting.')
         provider_id = str(uuid.uuid4())
         now = time.time()
         db.execute('''INSERT INTO wa_followup_messages
-            (id,contact_id,task_id,direction,kind,status,created,updated)
-            VALUES(?,?,?,'outbound','template','sending',?,?)''',
-            (provider_id,task['contact_id'],action.task_id,now,now))
+            (id,contact_id,task_id,owner_id,direction,kind,status,created,updated)
+            VALUES(?,?,?,?,'outbound','template','sending',?,?)''',
+            (provider_id,task['contact_id'],action.task_id,owner_id,now,now))
         db.commit()
     version = os.environ['WHATSAPP_GRAPH_VERSION']
-    number_id = os.environ['WHATSAPP_PHONE_NUMBER_ID']
-    token = os.environ['WHATSAPP_ACCESS_TOKEN']
+    number_id = account['phone_number_id']
+    token = account['access_token']
     body = {'messaging_product':'whatsapp','recipient_type':'individual',
             'to':task['wa_id'],'type':'template',
             'template':template_payload(verified, task['name'])}
@@ -485,25 +538,28 @@ async def followups_send(action: SendAction):
     return {'success':True,'status':'sent','task_id':action.task_id}
 
 
-def record_inbound(event: dict):
+def record_inbound(event: dict, owner_id: str | None = None):
     """Attach one verified inbound message only when its sender is unambiguous."""
     initialize()
+    owner_id = owner_id or event.get('owner_id') or auth.current_owner_id()
     sender = event.get('sender','')
     if not re.fullmatch(r'[0-9]{7,20}',sender):
         return None
     with _database() as db:
-        contact = db.execute('SELECT * FROM wa_contacts WHERE wa_id=?',(sender,)).fetchone()
+        contact = db.execute('SELECT * FROM wa_contacts WHERE wa_id=? AND owner_id=?',
+                             (sender,owner_id)).fetchone()
         if not contact:
             return None
-        active = db.execute('''SELECT id FROM wa_followup_tasks WHERE contact_id=?
-            AND status IN ('waiting','review') ORDER BY created DESC LIMIT 2''',(contact['id'],)).fetchall()
+        active = db.execute('''SELECT id FROM wa_followup_tasks WHERE contact_id=? AND owner_id=?
+            AND status IN ('waiting','review') ORDER BY created DESC LIMIT 2''',
+            (contact['id'],owner_id)).fetchall()
         task_id = active[0]['id'] if len(active)==1 else None
         provider_id = event.get('message_id')
         if provider_id:
             db.execute('''INSERT OR IGNORE INTO wa_followup_messages
-                (id,contact_id,task_id,direction,kind,provider_id,status,body,created,updated)
-                VALUES(?,?,?,'inbound',?,?,?,?,?,?)''',
-                (str(uuid.uuid4()),contact['id'],task_id,event['kind'],provider_id,
+                (id,contact_id,owner_id,task_id,direction,kind,provider_id,status,body,created,updated)
+                VALUES(?,?,?,?,'inbound',?,?,?,?,?,?)''',
+                (str(uuid.uuid4()),contact['id'],owner_id,task_id,event['kind'],provider_id,
                  'received','',event.get('received_at') or time.time(),time.time()))
         if task_id and event.get('message_id'):
             db.execute("UPDATE wa_followup_tasks SET status='review' WHERE id=? AND status='waiting'",
@@ -512,41 +568,48 @@ def record_inbound(event: dict):
 
 
 def complete_inbound(message_id: str | None, *, transcript: str, translation: str,
-                     saved: bool, status: str = 'processed'):
+                     saved: bool, status: str = 'processed', owner_id: str | None = None):
     if not message_id:
         return
     initialize()
+    owner_id = owner_id or auth.current_owner_id()
     with _database() as db:
         db.execute('''UPDATE wa_followup_messages SET status=?, transcript=?,
-            translation=?,updated=? WHERE provider_id=? AND kind='audio' ''',
-            (status, transcript if saved else '', translation if saved else '',time.time(),message_id))
+            translation=?,updated=? WHERE provider_id=? AND kind='audio' AND owner_id=? ''',
+            (status, transcript if saved else '', translation if saved else '',
+             time.time(),message_id,owner_id))
 
 
-def receive_webhook_text(event: dict):
+def receive_webhook_text(event: dict, owner_id: str | None = None):
     """Save the minimum text reply metadata/content and bump the matched task."""
-    task_id = record_inbound(event)
+    owner_id = owner_id or event.get('owner_id') or auth.current_owner_id()
+    task_id = record_inbound(event, owner_id)
     if not event.get('message_id'):
         return task_id
     with _database() as db:
         db.execute('''UPDATE wa_followup_messages SET body=?,status='received',updated=?
-            WHERE provider_id=? AND kind='text' ''',
-            (event.get('body','') if voice_feedback.get_save_to_database() else '',
-             time.time(),event['message_id']))
+            WHERE provider_id=? AND kind='text' AND owner_id=? ''',
+            (event.get('body','') if voice_feedback.get_save_to_database(owner_id) else '',
+             time.time(),event['message_id'],owner_id))
         if event.get('body','').strip().casefold() in {'stop','unsubscribe','取消订阅','停止联系'}:
-            db.execute("UPDATE wa_contacts SET consent='revoked',consent_source='Contact requested no further messages',updated=? WHERE wa_id=?",
-                       (time.time(),event['sender']))
+            db.execute("""UPDATE wa_contacts SET consent='revoked',
+                consent_source='Contact requested no further messages',updated=?
+                WHERE wa_id=? AND owner_id=?""", (time.time(),event['sender'],owner_id))
     return task_id
 
 
-def update_status(provider_id: str, status: str):
+def update_status(provider_id: str, status: str, owner_id: str | None = None):
     if status not in {'sent','delivered','read','failed'}:
         return
     initialize()
+    owner_id = owner_id or auth.current_owner_id()
     rank={'sending':-1,'sent':0,'delivered':1,'read':2,'failed':3,'unknown':4}
     with _database() as db:
-        row=db.execute('SELECT status FROM wa_followup_messages WHERE provider_id=?',(provider_id,)).fetchone()
+        row=db.execute('SELECT status FROM wa_followup_messages WHERE provider_id=? AND owner_id=?',
+                       (provider_id,owner_id)).fetchone()
         current = row['status'] if row else None
         if row and (current == 'unknown' or
                     (current not in {'read','failed'} and rank.get(status,0)>=rank.get(current,-1))):
-            db.execute('UPDATE wa_followup_messages SET status=?,updated=? WHERE provider_id=?',
-                       (status,time.time(),provider_id))
+            db.execute('''UPDATE wa_followup_messages SET status=?,updated=?
+                WHERE provider_id=? AND owner_id=?''',
+                       (status,time.time(),provider_id,owner_id))
